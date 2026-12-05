@@ -6,7 +6,7 @@ This runbook documents the checked-in delivery path. It does not authorize publi
 
 1. `.github/workflows/docker-image.yml` runs on pushes to `main` and `env_modernization`.
 2. GitHub Actions cross-builds the Dockerfile for `linux/arm64`.
-3. The workflow publishes `aidanb1409/compostsense_firmware:latest`.
+3. The workflow publishes `ghcr.io/soundbendor/compostsense_firmware:latest` (alongside a `sha-<commit>` tag) to GHCR.
 4. `deploy/docker-compose.yml` configures Balena to consume that mutable tag.
 5. `deploy/balena.yml` records the application name and an independent version string.
 

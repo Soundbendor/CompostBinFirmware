@@ -1,6 +1,6 @@
 # Reuse the ARM64 dependencies and model from a previously published image.
 # Pin FIRMWARE_BASE to a digest matching the working branch when available.
-ARG FIRMWARE_BASE=aidanb1409/compostsense_firmware:latest
+ARG FIRMWARE_BASE=ghcr.io/soundbendor/compostsense_firmware:latest
 FROM ${FIRMWARE_BASE}
 
 WORKDIR /firmware

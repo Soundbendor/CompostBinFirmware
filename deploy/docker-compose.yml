@@ -4,7 +4,7 @@ volumes:
 
 services:
   balena-deploy:
-    image: aidanb1409/compostsense_firmware:latest
+    image: ghcr.io/soundbendor/compostsense_firmware:latest
     privileged: true
     tty: true
     network_mode: host
