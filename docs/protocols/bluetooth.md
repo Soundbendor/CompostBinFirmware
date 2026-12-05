@@ -27,10 +27,10 @@ Service UUID: `ABC0`
 
 | Characteristic UUID | Flags | Current behavior |
 | --- | --- | --- |
-| `ABC1` | read/write/write-without-response | Accepts `apiKey`, `endpoint`, and `port`; a read returns whether the secure heartbeat succeeds. |
-| `ABC2` | read | Returns `apiKey` and Raspberry Pi `deviceID`. |
+| `ABC1` | read/write/write-without-response | Accepts `apiKey`, `endpoint`, and `port`; persists `apiKey` to `/firmware/data/api_credentials.json` (`0600`) and a read returns whether the secure heartbeat succeeds. |
+| `ABC2` | read | Resolves `apiKey` (lazily self-enrolling via `POST /api/auth/enroll` if `FASTAPI_KEY` and cached credentials are absent) and returns `apiKey` plus Raspberry Pi `deviceID`. |
 
-The setter updates environment variables only within the Bluetooth worker and refreshes that service's `RequestHandler`. The current implementation does not establish durable credential storage or propagation to the publisher process.
+The `ABC1` setter persists `apiKey` under `/firmware/data/api_credentials.json` so it survives restarts and is visible to `AsyncPublisher`. `endpoint` and `port` remain environment-scoped unless set via OpenBalena fleet variables.
 
 ## Debug service
 

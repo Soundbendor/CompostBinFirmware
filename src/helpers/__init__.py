@@ -9,6 +9,8 @@ from time import time
 
 import httpx
 
+from drivers.DeviceKeyManager import DeviceKeyManager
+
 
 TWO_HOURS_SECONDS = 7200
 # TWO_HOURS_SECONDS = 20
@@ -101,10 +103,11 @@ Handles requests to remote APIs (S3 and FastAPI)
 
 
 class RequestHandler:
-    def __init__(self, dataDir="../data"):
+    def __init__(self, dataDir="../data", key_manager: DeviceKeyManager | None = None):
         self.dataDir = dataDir
-        self.updateAPICreds()
         self.serial = self._getSerial()
+        self.key_manager = key_manager or DeviceKeyManager(data_dir=self.dataDir)
+        self.updateAPICreds()
 
         logging.basicConfig(
             format="%(levelname)s [%(asctime)s] %(name)s - %(message)s",
@@ -126,11 +129,24 @@ class RequestHandler:
             return False
 
     """
+    Ensure a valid API key is available from env, persisted storage, or self-enrollment
+    """
+
+    def ensureAPIKey(self, *, force_retry: bool = False):
+        key = self.key_manager.ensure_api_key(
+            device_id=str(self.serial),
+            endpoint_url=self.endpoint,
+            force_retry=force_retry,
+        )
+        self.apiKey = key
+        return self.apiKey
+
+    """
     Get the currently set API key
     """
 
     def getAPIKey(self):
-        return self.apiKey
+        return self.ensureAPIKey()
 
     """
     Test method to verify our API key is functioning
@@ -139,6 +155,9 @@ class RequestHandler:
     """
 
     def sendHeartbeat(self):
+        if not self.endpoint:
+            logging.error("Cannot send heartbeat: API endpoint is not configured.")
+            return False
         endpoint = self.endpoint + "/api/health/heartbeat"
         client = httpx.Client(verify=False)
 
@@ -162,23 +181,36 @@ class RequestHandler:
             return False
 
     """
-    Request that the API credentials be updated to the most recent ones stored in the file
+    Request that the API credentials be updated to the most recent ones stored in the environment or persisted file
     """
 
     def updateAPICreds(self):
-        self.apiKey = os.getenv("FASTAPI_KEY")
-        endpoint = os.getenv("ENDPOINT")
-        self.port = os.getenv("PORT")
-        self.endpoint = f"https://{endpoint}:{self.port}"
+        self.apiKey = self.key_manager.get_existing_key()
+        endpoint = (os.getenv("ENDPOINT") or "").strip()
+        self.port = (os.getenv("PORT") or "").strip() or None
+        if endpoint and self.port:
+            self.endpoint = f"https://{endpoint}:{self.port}"
+        elif endpoint:
+            self.endpoint = f"https://{endpoint}"
+        else:
+            self.endpoint = None
 
     """
     Send a secure heartbeat request to the API
     """
 
     def sendSecureHeartbeat(self):
+        if not self.endpoint:
+            logging.error("Cannot send secure heartbeat: API endpoint is not configured.")
+            return False
+        api_key = self.ensureAPIKey()
+        if not api_key:
+            logging.error("Cannot send secure heartbeat: FastAPI key unavailable.")
+            return False
+
         endpoint = self.endpoint + "/api/health/secure_heartbeat"
         headers = {
-            "token": self.apiKey,
+            "token": api_key,
         }
         client = httpx.Client(verify=False)
         try:
@@ -198,6 +230,15 @@ class RequestHandler:
             return False
 
     def sendAPIRequest(self, fileNames: dict, data: dict):
+        if not self.endpoint:
+            logging.error("Cannot upload scan: API endpoint is not configured.")
+            return (False, -1, "Missing API endpoint")
+
+        api_key = self.ensureAPIKey()
+        if not api_key:
+            logging.error("Cannot upload scan: FastAPI key unavailable.")
+            return (False, -1, "Missing FastAPI key")
+
         endpoint = self.endpoint + "/api/scan"
 
         # Get current timestamp
@@ -205,7 +246,7 @@ class RequestHandler:
 
         basenames = {k: os.path.basename(v) for k, v in fileNames.items()}
         headers = {
-            "token": self.apiKey,
+            "token": api_key,
             "accept": "application/json",
         }
 

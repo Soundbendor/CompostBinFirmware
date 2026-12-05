@@ -1,0 +1,13 @@
+{
+  "request": {
+    "balena_uuid": "0123456789abcdef0123456789abcdef",
+    "deviceID": "fixture-bin-0001"
+  },
+  "response": {
+    "apiKey": "fixture-enrolled-api-key",
+    "deviceID": "fixture-bin-0001",
+    "balena_uuid": "0123456789abcdef0123456789abcdef",
+    "key_prefix": "fixture-en",
+    "created_at": "2026-01-01T00:00:00Z"
+  }
+}
