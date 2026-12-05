@@ -23,6 +23,7 @@ from bluez_peripheral.gatt.characteristic import characteristic
 from bluez_peripheral.gatt.service import Service, ServiceCollection
 from bluez_peripheral.util import Adapter, get_message_bus
 
+from drivers.DeviceKeyManager import PROTECTED_DATA_FILES
 from drivers.DriverBase import DriverBase
 from helpers import RequestHandler
 
@@ -326,10 +327,20 @@ class BluetoothDriver(DriverBase):
                 print(f"An error occurred: {e}")
                 return False
            
-            # Set the new credentials as environment variables
+            # Set the new credentials as environment variables and persist the API key
             os.environ["FASTAPI_KEY"] = data["apiKey"]
             os.environ["ENDPOINT"] = data["endpoint"]
             os.environ["PORT"] = str(data["port"])
+            if data.get("apiKey"):
+                try:
+                    self.requests.key_manager.save_key(
+                        str(data["apiKey"]), device_id=str(self.requests.serial)
+                    )
+                except OSError as exc:
+                    logging.warning(
+                        "Unable to persist BLE-configured API key (%s).",
+                        type(exc).__name__,
+                    )
 
             # Then have the requests library update the credentials currently loaded into the system
             self.requests.updateAPICreds()
@@ -337,7 +348,8 @@ class BluetoothDriver(DriverBase):
 
         @characteristic("ABC2", CharFlags.READ)
         def getAPIKey(self, options):
-            response = {"apiKey": self.requests.getAPIKey(), "deviceID": self.requests.serial}
+            api_key = self.requests.ensureAPIKey(force_retry=True)
+            response = {"apiKey": api_key, "deviceID": self.requests.serial}
 
             return json.dumps(response).encode("utf-8")
 
@@ -354,6 +366,8 @@ class BluetoothDriver(DriverBase):
             try:
                 filesInDir = os.listdir("../data")
                 for file in filesInDir:
+                    if file in PROTECTED_DATA_FILES:
+                        continue
                     file_path = os.path.join("../data", file)
                     if os.path.isfile(file_path):
                         os.remove(file_path)

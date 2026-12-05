@@ -38,7 +38,8 @@ The names `ThreadedDriver` and `proccessList` are historical: these workers are 
 | Sensor drivers | Initialize hardware, update shared values, react to capture/control events, and write media under the persistent data directory. |
 | `AsyncPublisher` | Transcribes user-triggered audio, caches pending packets in `cachedData.dat`, uploads scans, and deletes acknowledged media. |
 | `WiFiManager` and `BluetoothDriver` | Call NetworkManager commands, advertise GATT services, accept setup values, and report connection state. |
-| `RequestHandler` | Builds the server URL, reads API credentials, creates the multipart request, and sends heartbeat/upload requests. |
+| `RequestHandler` | Builds the server URL, reads or lazily self-enrolls API credentials via `DeviceKeyManager`, creates the multipart request, and sends heartbeat/upload requests. |
+| `DeviceKeyManager` | Resolves `FASTAPI_KEY` from the environment or `/firmware/data/api_credentials.json`, or performs one-time TLS-verified self-enrollment against `/api/auth/enroll` using `BALENA_DEVICE_UUID` and `BALENA_API_KEY` under an inter-process lock. |
 | `BalenaTagReporter` | Publishes the latest device tag value from a worker thread, retries failures with capped backoff, and never blocks the caller. |
 
 ## Scan flow
@@ -79,8 +80,9 @@ Reporting runs on its own worker thread inside `BalenaTagReporter`, is created d
 - `/firmware/data/bme688_state.txt` stores BME688/BSEC calibration state. Completed calibrations are written to a temporary file in the same directory and moved into place atomically, so a failed write leaves the previous valid curve readable.
 - `/firmware/data/config.json` stores the muted preference.
 - `/firmware/data/cachedData.dat` stores the current offline queue.
+- `/firmware/data/api_credentials.json` (`0600`) stores the device's self-enrolled or BLE-configured FastAPI key across restarts and worker processes (protected from `DebugService` cache clearing).
 
-Bluetooth writes API values to its own process environment. The persistence and propagation of those values to the publisher are not established by the current architecture.
+`FASTAPI_KEY` environment variables still take precedence when present for backwards compatibility. When unset, `DeviceKeyManager` coordinates one-time enrollment across `AsyncPublisher` and `BluetoothDriver` using `/firmware/data/api_credentials.lock`.
 
 ## Packaging and deployment
 
