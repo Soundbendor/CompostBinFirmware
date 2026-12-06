@@ -3,7 +3,6 @@ FROM ghcr.io/astral-sh/uv:python3.14-bookworm
 
 # Copy our code to the firmware directory
 WORKDIR /firmware
-COPY dependencies /firmware/dependencies
 
 # Update apt sources
 RUN apt-get update
@@ -69,8 +68,10 @@ ARG WHISPER_MODEL_REVISION=d1d751a5f8271d482d14ca55d9e2deeebbae577f
 ENV WHISPER_MODEL_PATH=/firmware/models/faster-whisper-small.en
 RUN /firmware/.venv/bin/python3 -c "import os; from huggingface_hub import snapshot_download; snapshot_download(repo_id='Systran/faster-whisper-small.en', revision=os.environ['WHISPER_MODEL_REVISION'], local_dir=os.environ['WHISPER_MODEL_PATH'], allow_patterns=['config.json', 'model.bin', 'tokenizer.json', 'vocabulary.*'])"
 
-# RUN mv /firmware/dependencies/librealsense2.so /usr/local/lib/python3.14/site-packages/librealsense2.so
-# RUN mv /firmware/dependencies/pyrealsense2.cpython-314-aarch64-linux-gnu.so /usr/local/lib/python3.14/site-packages/pyrealsense2.cpython-314-aarch64-linux-gnu.so
+# Install native RealSense libraries into standard loader and site-packages paths
+COPY dependencies/realsense/librealsense2.so.2.57 /usr/local/lib/librealsense2.so.2.57
+COPY dependencies/realsense/pyrealsense2.cpython-314-aarch64-linux-gnu.so /firmware/.venv/lib/python3.14/site-packages/pyrealsense2.cpython-314-aarch64-linux-gnu.so
+RUN ldconfig
 
 COPY media /firmware/media
 COPY src /firmware/src
