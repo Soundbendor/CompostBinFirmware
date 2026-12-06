@@ -4,7 +4,7 @@
 
 The firmware runs on Raspberry Pi 5 devices inside a privileged ARM64 Balena container. It collects sensor and media data when the lid closes, provides Bluetooth-based setup and local feedback, retains uploads while offline, and sends multipart scans to the Smart Compost Bin server.
 
-The current application is Python 3.14 managed by `uv`. Native components include Intel RealSense, Bosch BSEC/BME68x, Raspberry Pi GPIO/I2C/SPI libraries, and `whisper.cpp`.
+The current application is Python 3.14 managed by `uv`. Native components include Intel RealSense (`librealsense2`/`pyrealsense2`), Bosch BSEC/BME68x, Raspberry Pi GPIO/I2C/SPI libraries (`gpiod`, `lgpio`), and `faster-whisper` (`ctranslate2` + `PyAV`). Image encoding uses `numpy` and `Pillow` (no OpenCV).
 
 ## Current process topology
 
@@ -86,8 +86,8 @@ Reporting runs on its own worker thread inside `BalenaTagReporter`, is created d
 
 ## Packaging and deployment
 
-- `pyproject.toml` and `uv.lock` define the Python environment used by the current Docker build.
-- The Dockerfile separately builds the vendored BME68x package and `whisper.cpp`, downloads a speech model, and copies native RealSense artifacts with the application source.
+- `pyproject.toml` and `uv.lock` define the Python environment used by the current Docker build (with Raspberry Pi `rpi-lgpio` locked under the optional `pi` extra).
+- The 3-stage `Dockerfile` pre-quantizes `openai/whisper-small.en` to CTranslate2 `int8` on `$BUILDPLATFORM` (`model` stage), compiles pinned `lgpio`, the vendored BME68x/BSEC wheel, and the locked Python venv (`builder` stage), and assembles a `python:3.14-slim-bookworm` runtime image (`runtime` stage) with `librealsense2.so.2.57` in `/usr/local/lib`, `pyrealsense2` in `site-packages`, and runtime-only apt libraries.
 - `.github/workflows/docker-image.yml` cross-builds `linux/arm64` and publishes a Docker image.
 - `deploy/docker-compose.yml` runs that image with host networking, DBus, the `balena-api` feature label, persistent storage, device mappings, and privileged access.
 - `deploy/balena.yml` contains separate application metadata.
