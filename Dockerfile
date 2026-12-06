@@ -48,20 +48,21 @@ ENV UV_TOOL_BIN_DIR=/usr/local/bin
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --locked --no-install-project
+    uv sync --locked --no-install-project --extra pi
 
 # Exercise the native decoder on the target architecture before packaging models.
 COPY src/tests/smoke/test_audio_decoder.py /tmp/test_audio_decoder.py
 RUN /firmware/.venv/bin/python3 /tmp/test_audio_decoder.py
 
-# hotfix patch - keep lgpio 
-RUN uv pip install rpi-lgpio 
-
-# Compile BSEC library
-COPY bme68x-python-library-bsec2.6.1.0 /firmware/bme68x-python-library-bsec2.6.1.0
-WORKDIR /firmware/bme68x-python-library-bsec2.6.1.0
-RUN BSEC2=64; export BSEC2; /firmware/.venv/bin/python3 setup.py install
-WORKDIR /firmware
+# Compile BSEC library into a wheel without leaving setuptools or vendor sources in runtime
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,source=bme68x-python-library-bsec2.6.1.0,target=/mnt/bme68x-src \
+    cp -r /mnt/bme68x-src /tmp/bme68x-src \
+    && uv venv /tmp/build-venv \
+    && uv pip install --python /tmp/build-venv/bin/python setuptools==81.0.0 wheel \
+    && (cd /tmp/bme68x-src && BSEC2=64 /tmp/build-venv/bin/python setup.py bdist_wheel --dist-dir /tmp/wheels) \
+    && uv pip install --python /firmware/.venv/bin/python --no-cache --no-deps /tmp/wheels/bme68x-*.whl \
+    && rm -rf /tmp/bme68x-src /tmp/build-venv /tmp/wheels
 
 # Package a fixed model snapshot. Runtime transcription never downloads models.
 ARG WHISPER_MODEL_REVISION=d1d751a5f8271d482d14ca55d9e2deeebbae577f

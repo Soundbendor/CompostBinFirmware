@@ -15,18 +15,16 @@ dependencies = [
     "faster-whisper==1.2.1",
     "gpiod>=2.4.2",
     "httpx>=0.28.1",
-    # The Docker build downloads the pinned transcription model snapshot.
-    "huggingface-hub>=1.33.0",
     "numpy>=2.4.4",
     "pillow>=12.2.0",
     "pyaudio>=0.2.14",
     "pynau7802>=0.2.2",
-    # Keep existing GPIO backends until they are validated on the deployed Pi.
-    "rpi-gpio>=0.7.1",
-    "rpi-ws281x>=5.0.0",
-    # Required by the vendored BSEC setup.py install in the Docker build.
-    "setuptools==81.0.0",
     "smbus2>=0.4.3",
+]
+
+[project.optional-dependencies]
+pi = [
+    "rpi-lgpio==0.6",
 ]
 
 [dependency-groups]
