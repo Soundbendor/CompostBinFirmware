@@ -18,7 +18,6 @@ dependencies = [
     # The Docker build downloads the pinned transcription model snapshot.
     "huggingface-hub>=1.33.0",
     "numpy>=2.4.4",
-    "opencv-python>=4.13.0.92",
     "pillow>=12.2.0",
     "pyaudio>=0.2.14",
     "pynau7802>=0.2.2",

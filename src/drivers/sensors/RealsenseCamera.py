@@ -8,11 +8,43 @@ import logging
 from multiprocessing import Event
 from time import gmtime, strftime, time
 
-import cv2
 import numpy as np
+from PIL import Image
 import pyrealsense2 as rs
 
 from drivers.DriverBase import DriverBase
+
+
+def _build_jet_lut_rgb() -> np.ndarray:
+    xp = (0.0, 0.125, 0.375, 0.625, 0.875, 1.0)
+    v = np.linspace(0.0, 1.0, 256)
+    r = np.rint(np.interp(v, xp, (0.0, 0.0, 0.0, 1.0, 1.0, 0.5)) * 255.0).astype(
+        np.uint8
+    )
+    g = np.rint(np.interp(v, xp, (0.0, 0.0, 1.0, 1.0, 0.0, 0.0)) * 255.0).astype(
+        np.uint8
+    )
+    b = np.rint(np.interp(v, xp, (0.5, 1.0, 1.0, 0.0, 0.0, 0.0)) * 255.0).astype(
+        np.uint8
+    )
+    return np.stack((r, g, b), axis=1)
+
+
+_JET_LUT_RGB = _build_jet_lut_rgb()
+
+
+def _scale_depth_to_uint8(depth_image: np.ndarray, alpha: float = 0.03) -> np.ndarray:
+    return np.clip(np.rint(np.abs(depth_image) * alpha), 0, 255).astype(np.uint8)
+
+
+def _colorize_depth_rgb(depth_image: np.ndarray, alpha: float = 0.03) -> np.ndarray:
+    return _JET_LUT_RGB[_scale_depth_to_uint8(depth_image, alpha=alpha)]
+
+
+def _save_rgb_jpeg(rgb_image: np.ndarray, output_path: str) -> None:
+    Image.fromarray(np.ascontiguousarray(rgb_image), mode="RGB").save(
+        output_path, format="JPEG", quality=95
+    )
 
 
 class RealsenseCam(DriverBase):
@@ -142,9 +174,7 @@ class RealsenseCam(DriverBase):
                     colorized = self.realsense_colorizer.process(frames)
                     depth_image = np.asanyarray(depth_frame.get_data())
                     color_image = np.asanyarray(color_frame.get_data())
-                    depth_colormap = cv2.applyColorMap(
-                        cv2.convertScaleAbs(depth_image, alpha=0.03), cv2.COLORMAP_JET
-                    )
+                    depth_rgb = _colorize_depth_rgb(depth_image, alpha=0.03)
 
                     # Generate our .ply file and save our images to the disk
                     self.realsense_pointcloud.map_to(color_frame)
@@ -153,8 +183,9 @@ class RealsenseCam(DriverBase):
                     # Export .ply file
                     points.export_to_ply(fileNames["topologyMap"], color_frame)
 
-                    cv2.imwrite(fileNames["depthImage"], depth_colormap)
-                    cv2.imwrite(fileNames["colorImage"], color_image)
+                    _save_rgb_jpeg(depth_rgb, fileNames["depthImage"])
+                    # color_frame uses rs.format.bgr8; convert BGR -> RGB before saving JPEG.
+                    _save_rgb_jpeg(color_image[..., ::-1], fileNames["colorImage"])
                     self.controllerConnection.send(fileNames)
                     logging.info("Captured frames successfully!")
 
@@ -194,7 +225,7 @@ class RealsenseCam(DriverBase):
         vtx = np.asanyarray(points.get_vertices())
         rgbd_tensor = np.zeros((self.camera_height, self.camera_width, 4), np.int32)
 
-        r, g, b = cv2.split(color_image)
+        r, g, b = color_image[:, :, 0], color_image[:, :, 1], color_image[:, :, 2]
         # For each line in the
         totalIndex = 0
         for vertical in range(self.camera_height):
