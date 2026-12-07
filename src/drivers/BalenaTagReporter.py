@@ -123,6 +123,7 @@ class BalenaTagReporter:
 
         self._condition = threading.Condition()
         self._desired_state: str | None = None
+        self._in_flight_state: str | None = None
         # Never acknowledged in this process, so startup always republishes.
         self._acknowledged_state: str | None = None
         self._sequence = 0
@@ -197,11 +198,18 @@ class BalenaTagReporter:
     update was suppressed as an acknowledged or already queued duplicate.
     """
 
+    def _current_target_state(self) -> str | None:
+        if self._desired_state is not None:
+            return self._desired_state
+        if self._in_flight_state is not None:
+            return self._in_flight_state
+        return self._acknowledged_state
+
     def set_state(self, state: str) -> bool:
         with self._condition:
             if self._stopping:
                 return False
-            if state == self._acknowledged_state or state == self._desired_state:
+            if state == self._current_target_state():
                 return False
 
             self._desired_state = state
@@ -232,6 +240,7 @@ class BalenaTagReporter:
                     return
                 state = self._desired_state
                 self._desired_state = None
+                self._in_flight_state = state
                 sequence = self._sequence
 
             self._publish_until_settled(state, sequence)
@@ -248,10 +257,13 @@ class BalenaTagReporter:
                 self._log_failure(error)
                 delay = self._wait_before_retry(delay, sequence)
                 if delay is None:
+                    with self._condition:
+                        self._in_flight_state = None
                     return
                 continue
 
             with self._condition:
+                self._in_flight_state = None
                 # A newer state arrived while this request was in flight, so the
                 # response cannot be treated as the current published value.
                 if not self._stopping and self._sequence == sequence:

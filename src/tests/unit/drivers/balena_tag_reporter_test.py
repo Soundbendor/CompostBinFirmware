@@ -238,6 +238,97 @@ def test_an_older_in_flight_response_does_not_discard_a_newer_update(calls):
     assert [value for _, _, value in calls][:2] == [STATE_CALIBRATING, STATE_UNHEALTHY]
 
 
+def test_reverting_to_acknowledged_state_while_new_state_is_in_flight(calls):
+    hold = threading.Event()
+    hold.set()
+    entered = threading.Event()
+    reporter = make_reporter(lambda: FakeClient(calls, hold=hold, entered=entered))
+    try:
+        assert reporter.set_state(STATE_CALIBRATED) is True
+        assert wait_for(lambda: reporter.acknowledged_state == STATE_CALIBRATED)
+
+        # Hold the next publish so CALIBRATING stays in flight while CALIBRATED arrives.
+        hold.clear()
+        entered.clear()
+        assert reporter.set_state(STATE_CALIBRATING) is True
+        assert entered.wait(5.0)
+
+        assert reporter.set_state(STATE_CALIBRATED) is True
+
+        hold.set()
+        assert wait_for(lambda: len(calls) == 3)
+        assert wait_for(lambda: reporter.acknowledged_state == STATE_CALIBRATED)
+    finally:
+        hold.set()
+        reporter.close()
+
+    assert [value for _, _, value in calls] == [
+        STATE_CALIBRATED,
+        STATE_CALIBRATING,
+        STATE_CALIBRATED,
+    ]
+
+
+def test_reverting_to_acknowledged_state_during_retry_backoff(calls):
+    failed_calibrating = threading.Event()
+
+    class RetryingTagResource:
+        def set(self, device_uuid, tag_key, value):
+            calls.append((device_uuid, tag_key, value))
+            if value == STATE_CALIBRATING and not failed_calibrating.is_set():
+                failed_calibrating.set()
+                raise RuntimeError("offline")
+
+    client = FakeModels(FakeDevice(RetryingTagResource()))
+    wrapper = type("Client", (), {"models": client})()
+    # Real monotonic clock ensures CALIBRATING enters a 5s retry wait rather than spinning.
+    reporter = BalenaTagReporter(
+        tag_key=TAG_KEY,
+        device_uuid=DEVICE_UUID,
+        client_factory=lambda: wrapper,
+    )
+    try:
+        assert reporter.set_state(STATE_UNHEALTHY) is True
+        assert wait_for(lambda: reporter.acknowledged_state == STATE_UNHEALTHY)
+
+        assert reporter.set_state(STATE_CALIBRATING) is True
+        assert failed_calibrating.wait(5.0)
+        assert wait_for(lambda: reporter._last_failure_log is not None)
+
+        # Reverting to UNHEALTHY must not be suppressed by acknowledged_state == UNHEALTHY.
+        assert reporter.set_state(STATE_UNHEALTHY) is True
+        assert wait_for(lambda: len(calls) == 3)
+        assert wait_for(lambda: reporter.acknowledged_state == STATE_UNHEALTHY)
+    finally:
+        reporter.close()
+
+    assert [value for _, _, value in calls] == [
+        STATE_UNHEALTHY,
+        STATE_CALIBRATING,
+        STATE_UNHEALTHY,
+    ]
+
+
+def test_in_flight_duplicate_is_suppressed(calls):
+    hold = threading.Event()
+    entered = threading.Event()
+    reporter = make_reporter(lambda: FakeClient(calls, hold=hold, entered=entered))
+    try:
+        assert reporter.set_state(STATE_CALIBRATING) is True
+        assert entered.wait(5.0)
+
+        assert reporter.set_state(STATE_CALIBRATING) is False
+
+        hold.set()
+        assert wait_for(lambda: reporter.acknowledged_state == STATE_CALIBRATING)
+        time.sleep(0.05)
+    finally:
+        hold.set()
+        reporter.close()
+
+    assert [value for _, _, value in calls] == [STATE_CALIBRATING]
+
+
 def test_failures_are_retried_until_acknowledged(calls):
     failures = [RuntimeError("first"), RuntimeError("second")]
     reporter = make_reporter(lambda: FakeClient(calls, failures=failures))
