@@ -127,6 +127,7 @@ patcher = install_native_stubs()
 from drivers.sensors.BME688 import (  # noqa: E402
     BSEC_OK,
     BSEC_STATE_BLOB_LENGTH,
+    MAX_CALIBRATION_READ_FAILURES,
     BME688,
 )
 
@@ -243,7 +244,10 @@ def run_calibration_loop(driver, elapsed=CALIBRATION_SECONDS + 1):
     Run one calibration pass to completion in the calling thread.
     """
     driver.is_calibrating = True
-    with patch("drivers.sensors.BME688.time", StepClock(elapsed)):
+    with (
+        patch("drivers.sensors.BME688.time", StepClock(elapsed)),
+        patch("drivers.sensors.BME688.CALIBRATION_RETRY_DELAY_SECONDS", 0.0),
+    ):
         driver._run_calibration_thread(generation=driver.calibration_generation)
 
 
@@ -699,6 +703,44 @@ def test_calibration_thread_exception_reports_unhealthy(reporter, data_dir):
     run_calibration_loop(driver)
 
     assert not (data_dir / "bme688_state.txt").exists()
+    assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_UNHEALTHY]
+
+
+def test_transient_read_errors_do_not_abort_calibration(reporter, data_dir):
+    driver = build_driver()
+    driver.initialize()
+    low_accuracy = {**SYNTHETIC_READING, "iaq_accuracy": 2}
+    # Fewer than MAX_CALIBRATION_READ_FAILURES errors, a valid reading that
+    # resets the counter, then another transient burst before completion.
+    sequence = (
+        [OSError("transient i2c")] * (MAX_CALIBRATION_READ_FAILURES - 1)
+        + [None, low_accuracy]
+        + [OSError("transient bsec")] * (MAX_CALIBRATION_READ_FAILURES - 1)
+        + [SYNTHETIC_READING]
+    )
+    driver.sensor.get_bsec_data = Mock(side_effect=sequence)
+    driver.calibration_wakeup = BoundedWakeup(driver, limit=50)
+
+    run_calibration_loop(driver)
+
+    assert (data_dir / "bme688_state.txt").read_text() == str(SYNTHETIC_STATE)
+    assert driver.data["calibrated"].value == 1
+    assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_CALIBRATED]
+
+
+def test_none_readings_do_not_reset_consecutive_calibration_failure_count(
+    reporter, data_dir
+):
+    driver = build_driver()
+    driver.initialize()
+    sequence = [OSError("bus error"), None, None] * MAX_CALIBRATION_READ_FAILURES
+    driver.sensor.get_bsec_data = Mock(side_effect=sequence)
+    driver.calibration_wakeup = BoundedWakeup(driver, limit=50)
+
+    run_calibration_loop(driver)
+
+    assert not (data_dir / "bme688_state.txt").exists()
+    assert driver.data["calibrated"].value == 0
     assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_UNHEALTHY]
 
 

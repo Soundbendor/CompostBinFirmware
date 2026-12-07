@@ -29,6 +29,9 @@ from multiprocessing import Value, Event
 BSEC_OK = 0
 # BSEC_MAX_STATE_BLOB_SIZE of the bsec_IAQ_Sel algo built by the Docker image.
 BSEC_STATE_BLOB_LENGTH = 238
+# Consecutive get_bsec_data() exceptions allowed before aborting 24h calibration.
+MAX_CALIBRATION_READ_FAILURES = 5
+CALIBRATION_RETRY_DELAY_SECONDS = 1.0
 
 
 class BME688(DriverBase):
@@ -375,20 +378,38 @@ class BME688(DriverBase):
         last_log = 0
 
         logging.info("BME688 Calibration thread started.")
+        consecutive_failures = 0
 
         try:
             # 1: Run 24hr data collection loop
             while self.is_calibrating:
                 state = None
                 while state is None and self.is_calibrating:
-                    with self.sensor_lock:
-                        state = self.sensor.get_bsec_data()
+                    try:
+                        with self.sensor_lock:
+                            state = self.sensor.get_bsec_data()
+                    except Exception as e:
+                        consecutive_failures += 1
+                        if consecutive_failures >= MAX_CALIBRATION_READ_FAILURES:
+                            raise
+                        logging.warning(
+                            "Transient BME688 read error during calibration (%d/%d): %s",
+                            consecutive_failures,
+                            MAX_CALIBRATION_READ_FAILURES,
+                            e,
+                        )
+                        self.calibration_wakeup.wait(CALIBRATION_RETRY_DELAY_SECONDS)
+                        continue
+
                     if not state:
                         # allow the thread to sleep, release the lock on bme688
                         self.calibration_wakeup.wait(1)
 
                 if state is None:
                     break
+
+                if state:
+                    consecutive_failures = 0
 
                 elapsed = time() - start_time
                 accuracy = state.get("iaq_accuracy", 0)
