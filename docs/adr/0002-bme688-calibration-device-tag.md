@@ -44,7 +44,7 @@ The existing trigger and completion rule are unchanged: `MainController` still r
 - The tag is the latest reported state, not an event history and not a heartbeat. A device with no configuration, a failing API, or a stopped application leaves whatever value was last written in place.
 - Pending reports live in memory only. After a restart the state is derived again from initialization and the saved curve.
 - Calibration-file writes became atomic. There is no format migration, and existing files remain readable.
-- The balena SDK declares a `timeout` setting in milliseconds but 17.3.0 does not apply it to its HTTP layer. The configured five-second value is therefore advisory; what actually bounds reporting work is the single worker thread and the retry cap.
+- The balena SDK declares a `timeout` setting in milliseconds but 17.3.0 does not pass it to `requests`. `BalenaTagReporter` therefore wraps the SDK's `requests` bindings (`balena.pine` and `balena.balena_auth`) to enforce the five-second HTTP timeout alongside the single worker thread and retry cap.
 - Fleet, app, and firmware versions still do not deploy atomically. Deploy the image and the `io.balena.features.balena-api` label together.
 
 ## Rejected alternatives

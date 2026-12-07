@@ -16,12 +16,15 @@ from drivers.BalenaTagReporter import (
     DEVICE_UUID_VARIABLE,
     RETRY_MAX_DELAY_SECONDS,
     RETRY_INITIAL_DELAY_SECONDS,
+    SDK_TIMEOUT_SECONDS,
     STATE_CALIBRATED,
     STATE_CALIBRATING,
     STATE_UNHEALTHY,
     TAG_KEY,
     BalenaTagReporter,
+    _TimedRequestsProxy,
     _balena_host_from_api_url,
+    _default_client_factory,
     next_retry_delay,
 )
 
@@ -451,6 +454,70 @@ def test_from_environment_is_disabled_for_an_unusable_api_url(caplog):
 
     assert reporter is None
     assert any("not a usable API address" in record.message for record in caplog.records)
+
+
+def test_failure_logs_include_http_status_code_without_response_body(calls, caplog):
+    class FakeRequestError(Exception):
+        def __init__(self, body, status_code):
+            super().__init__(body)
+            self.body = body
+            self.status_code = status_code
+
+    failures = [FakeRequestError("Bearer fixture-secret", 401)]
+    reporter = make_reporter(lambda: FakeClient(calls, failures=failures), FrozenClock())
+    try:
+        with caplog.at_level("WARNING"):
+            reporter.set_state(STATE_UNHEALTHY)
+            assert wait_for(lambda: reporter._last_failure_log is not None)
+    finally:
+        reporter.close()
+
+    text = "\n".join(record.message for record in caplog.records)
+    assert "FakeRequestError HTTP 401" in text
+    assert "fixture-secret" not in text
+
+
+def test_default_client_factory_enforces_http_timeout_on_sdk_requests(monkeypatch):
+    import balena.balena_auth as balena_auth
+    import balena.pine as balena_pine
+
+    recorded = []
+
+    class FakeRequests:
+        def request(self, method, url, **kwargs):
+            recorded.append(("request", method, url, kwargs))
+            return "ok"
+
+        def get(self, url, **kwargs):
+            recorded.append(("get", "GET", url, kwargs))
+            return "ok"
+
+    fake_pine_requests = FakeRequests()
+    fake_auth_requests = FakeRequests()
+    monkeypatch.setattr(balena_pine, "requests", fake_pine_requests)
+    monkeypatch.setattr(balena_auth, "requests", fake_auth_requests)
+
+    _default_client_factory("example.invalid", "fixture-api-key")
+    first_pine_proxy = balena_pine.requests
+    first_auth_proxy = balena_auth.requests
+
+    assert isinstance(first_pine_proxy, _TimedRequestsProxy)
+    assert isinstance(first_auth_proxy, _TimedRequestsProxy)
+
+    # Calling the factory again must be idempotent and not double-wrap.
+    _default_client_factory("example.invalid", "fixture-api-key")
+    assert balena_pine.requests is first_pine_proxy
+    assert balena_auth.requests is first_auth_proxy
+
+    balena_pine.requests.request("GET", "https://api.example.invalid/v7/device")
+    balena_auth.requests.get("https://api.example.invalid/whoami")
+    balena_pine.requests.request(
+        "PATCH", "https://api.example.invalid/v7/device_tag", timeout=12.0
+    )
+
+    assert recorded[0][3]["timeout"] == SDK_TIMEOUT_SECONDS
+    assert recorded[1][3]["timeout"] == SDK_TIMEOUT_SECONDS
+    assert recorded[2][3]["timeout"] == 12.0
 
 
 def test_set_state_after_close_is_ignored(calls):

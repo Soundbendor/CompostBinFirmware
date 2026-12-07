@@ -31,6 +31,7 @@ REQUIRED_VARIABLES = (API_URL_VARIABLE, API_KEY_VARIABLE, DEVICE_UUID_VARIABLE)
 # The SDK documents this setting in milliseconds. TLS verification is left at
 # the requests default; nothing here disables certificate checking.
 SDK_TIMEOUT_MILLISECONDS = "5000"
+SDK_TIMEOUT_SECONDS = 5.0
 
 RETRY_INITIAL_DELAY_SECONDS = 5.0
 RETRY_MAX_DELAY_SECONDS = 300.0
@@ -70,6 +71,39 @@ def _balena_host_from_api_url(api_url: str) -> str | None:
     return host
 
 
+class _TimedRequestsProxy:
+    """
+    balena-sdk 17.3.0 accepts a ``timeout`` setting but calls ``requests``
+    without passing ``timeout=``, leaving socket reads unbounded. Wrap the
+    SDK's ``requests`` module references so every HTTP call enforces a
+    default timeout while preserving explicit overrides and TLS verification.
+    """
+
+    def __init__(self, wrapped: Any, timeout: float = SDK_TIMEOUT_SECONDS):
+        self._wrapped = wrapped
+        self._timeout = timeout
+
+    def request(self, method: str, url: str, **kwargs: Any) -> Any:
+        kwargs.setdefault("timeout", self._timeout)
+        return self._wrapped.request(method, url, **kwargs)
+
+    def get(self, url: str, **kwargs: Any) -> Any:
+        kwargs.setdefault("timeout", self._timeout)
+        return self._wrapped.get(url, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+
+def _ensure_sdk_timeouts(timeout: float = SDK_TIMEOUT_SECONDS) -> None:
+    import balena.balena_auth as balena_auth
+    import balena.pine as balena_pine
+
+    for module in (balena_pine, balena_auth):
+        if not isinstance(module.requests, _TimedRequestsProxy):
+            module.requests = _TimedRequestsProxy(module.requests, timeout)
+
+
 def _default_client_factory(api_host: str, api_key: str) -> Any:
     """
     Build a balena SDK client. Importing and constructing the SDK happens here
@@ -79,6 +113,7 @@ def _default_client_factory(api_host: str, api_key: str) -> Any:
 
     from balena import Balena
 
+    _ensure_sdk_timeouts()
     client = Balena(
         {
             "balena_host": api_host,
@@ -312,8 +347,14 @@ class BalenaTagReporter:
                 return
             self._last_failure_log = now
 
+        status_code = getattr(error, "status_code", None)
+        if isinstance(status_code, int) and not isinstance(status_code, bool):
+            detail = f"{type(error).__name__} HTTP {status_code}"
+        else:
+            detail = type(error).__name__
+
         logging.warning(
             "Reporting Balena device tag %s failed (%s); will retry",
             self._tag_key,
-            type(error).__name__,
+            detail,
         )
