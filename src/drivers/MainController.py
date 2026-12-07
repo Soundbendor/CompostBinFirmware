@@ -11,6 +11,7 @@ import uuid
 import logging
 from multiprocessing import Pipe, Queue
 
+from drivers.BalenaTagReporter import BalenaTagReporter, SERIAL_TAG_KEY
 from drivers.DriverManager import DriverManager
 from drivers.NetworkDriver import BluetoothDriver, WiFiManager
 from drivers.sensors.AsyncPublisher import AsyncPublisher
@@ -25,7 +26,22 @@ from drivers.sensors.RealsenseCamera import RealsenseCam
 from drivers.sensors.SoundController import SoundController
 
 # Additional Helper Methods
-from helpers import CalibrationLoader, Logging
+from helpers import CalibrationLoader, Logging, read_cpu_serial
+
+_PLACEHOLDER_SERIALS = frozenset({"", "0000000000000000", "ERROR000000000"})
+
+
+def _is_valid_serial(serial: str | None) -> bool:
+    if not isinstance(serial, str):
+        return False
+    candidate = serial.strip()
+    if not candidate or candidate in _PLACEHOLDER_SERIALS:
+        return False
+    if candidate.upper().startswith("ERROR"):
+        return False
+    if set(candidate) == {"0"}:
+        return False
+    return True
 
 
 class MainController:
@@ -35,6 +51,7 @@ class MainController:
 
     def __init__(self) -> None:
         self.is_initialized = False
+        self.serial_reporter: BalenaTagReporter | None = None
         calibration = CalibrationLoader("CalibrationDetails.json")
 
         if not os.path.exists("../data/"):
@@ -73,6 +90,7 @@ class MainController:
 
         # Preform the device setup
         self.initialSetup()
+        self._publishSerialTag()
 
         # After we have initialzied all the proccesses we want to flash green to signifiy we are done
         if self.manager.allProcsInitialized and not self.isBootFromUpdate:
@@ -273,12 +291,48 @@ class MainController:
         uid = str(uuid.uuid4())
         self.publisherQueue.put((uid, fileNames, self.manager.getJSON(), False))
 
+    def _createSerialReporter(self) -> BalenaTagReporter | None:
+        return BalenaTagReporter.from_environment(
+            tag_key=SERIAL_TAG_KEY,
+            warn_on_missing=False,
+        )
+
+    def _readSerial(self) -> str:
+        return read_cpu_serial()
+
+    def _publishSerialTag(self) -> None:
+        serial = self._readSerial()
+        if not _is_valid_serial(serial):
+            return
+
+        reporter = self._createSerialReporter()
+        self.serial_reporter = reporter
+        if reporter is None:
+            return
+
+        try:
+            reporter.set_state(serial.strip())
+        except Exception as e:
+            logging.error(
+                f"Unexpected error while reporting device serial tag: {type(e).__name__}"
+            )
+
     """
     Shutdown device connected via the DriverManager
     """
 
     def kill(self):
-        self.manager.kill()
+        reporter = getattr(self, "serial_reporter", None)
+        self.serial_reporter = None
+        if reporter is not None:
+            try:
+                reporter.close()
+            except Exception as e:
+                logging.error(f"Device serial reporter did not shut down: {e}")
+
+        manager = getattr(self, "manager", None)
+        if manager is not None:
+            manager.kill()
 
     def updateConfig(self):
         with open("../data/config.json", "w") as outFile:

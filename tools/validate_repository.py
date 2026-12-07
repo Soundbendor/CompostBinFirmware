@@ -48,6 +48,7 @@ SCAN_FIELDS = {
     "userTrigger",
     "deviceID",
     "commitID",
+    "balena_uuid",
 }
 
 SCAN_STRING_FIELDS = {
@@ -120,6 +121,8 @@ def validate_json_fixtures() -> int:
         fail("scan_payload.json userTrigger must be a boolean")
     if scan["commitID"] is not None and not isinstance(scan["commitID"], str):
         fail("scan_payload.json commitID must be null or a string")
+    if scan["balena_uuid"] is not None and not isinstance(scan["balena_uuid"], str):
+        fail("scan_payload.json balena_uuid must be null or a string")
     if not str(scan["deviceID"]).startswith("fixture-"):
         fail("scan fixture deviceID must be synthetic and start with 'fixture-'")
 

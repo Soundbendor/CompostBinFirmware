@@ -15,6 +15,7 @@
   "transcription": "fixture food description",
   "userTrigger": true,
   "deviceID": "fixture-device-0001",
-  "commitID": null
+  "commitID": null,
+  "balena_uuid": "0123456789abcdef0123456789abcdef"
 }
 

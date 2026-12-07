@@ -19,6 +19,7 @@ from drivers.BalenaTagReporter import (
     RETRY_MAX_DELAY_SECONDS,
     RETRY_INITIAL_DELAY_SECONDS,
     SDK_TIMEOUT_SECONDS,
+    SERIAL_TAG_KEY,
     STATE_CALIBRATED,
     STATE_CALIBRATING,
     STATE_UNHEALTHY,
@@ -140,6 +141,10 @@ def calls_fixture():
 
 def test_tag_key_matches_the_documented_contract():
     assert TAG_KEY == "BME688_CALIBRATED_STATE"
+
+
+def test_serial_tag_key_matches_the_documented_contract():
+    assert SERIAL_TAG_KEY == "RPI_SERIAL"
 
 
 def test_api_url_is_reduced_to_a_balena_host():

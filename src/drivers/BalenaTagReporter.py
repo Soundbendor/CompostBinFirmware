@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 # Cross-repository contract: dashboards and fleet queries read these exact names.
 TAG_KEY = "BME688_CALIBRATED_STATE"
 ACCURACY_TAG_KEY = "BME688_IAQ_ACCURACY"
+SERIAL_TAG_KEY = "RPI_SERIAL"
 
 STATE_UNHEALTHY = "UNHEALTHY"
 STATE_CALIBRATING = "CALIBRATING"

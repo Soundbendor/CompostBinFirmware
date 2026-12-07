@@ -16,6 +16,22 @@ TWO_HOURS_SECONDS = 7200
 # TWO_HOURS_SECONDS = 20
 
 
+def read_cpu_serial(cpuinfo_path: str = "/proc/cpuinfo") -> str:
+    """
+    Get the serial number of this specific Raspberry Pi by querying /proc/cpuinfo.
+    """
+    cpuserial = "0000000000000000"
+    try:
+        with open(cpuinfo_path, "r") as f:
+            for line in f:
+                if line[0:6] == "Serial":
+                    cpuserial = line[10:26]
+    except Exception:
+        cpuserial = "ERROR000000000"
+
+    return cpuserial
+
+
 class TimeHelper:
     def __init__(self):
         self.lastTime = time()
@@ -268,6 +284,7 @@ class RequestHandler:
             "userTrigger": bool(data["DriverManager"]["data"]["userTrigger"]),
             "deviceID": str(self.serial),
             "commitID": None,
+            "balena_uuid": (os.getenv("BALENA_DEVICE_UUID") or "").strip() or None,
         }
         data = {"data": json.dumps(payload)}
 
@@ -305,15 +322,4 @@ class RequestHandler:
     """
 
     def _getSerial(self):
-        # Extract serial from cpuinfo file
-        cpuserial = "0000000000000000"
-        try:
-            f = open("/proc/cpuinfo", "r")
-            for line in f:
-                if line[0:6] == "Serial":
-                    cpuserial = line[10:26]
-            f.close()
-        except:
-            cpuserial = "ERROR000000000"
-
-        return cpuserial
+        return read_cpu_serial()
