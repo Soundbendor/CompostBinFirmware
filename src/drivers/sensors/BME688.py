@@ -14,6 +14,8 @@ import bsecConstants as bsec
 
 from drivers.DriverBase import DriverBase
 from drivers.BalenaTagReporter import (
+    ACCURACY_MIN_INTERVAL_SECONDS,
+    ACCURACY_TAG_KEY,
     STATE_CALIBRATED,
     STATE_CALIBRATING,
     STATE_UNHEALTHY,
@@ -72,9 +74,10 @@ class BME688(DriverBase):
         # payloads are unchanged.
         self.has_valid_calibration = False
 
-        # Created during initialize(), inside the driver process, because it
-        # owns a worker thread and an SDK client.
+        # Created during initialize(), inside the driver process, because they
+        # own worker threads and SDK clients.
         self.tag_reporter = None
+        self.accuracy_reporter = None
 
         # Set this process to loop once a second
         self.setLoopTime(1)
@@ -96,6 +99,7 @@ class BME688(DriverBase):
 
     def initialize(self):
         self.tag_reporter = self._createReporter()
+        self.accuracy_reporter = self._createAccuracyReporter()
         self.has_valid_calibration = False
 
         try:
@@ -120,9 +124,12 @@ class BME688(DriverBase):
             logging.info("Initialization complete!")
             self.initialized = True
             self.data["initialized"].value = 1
-            self._reportState(
-                STATE_CALIBRATED if self.has_valid_calibration else STATE_UNHEALTHY
-            )
+            if self.has_valid_calibration:
+                self._reportState(STATE_CALIBRATED)
+                self._clearAccuracyTag()
+            else:
+                self._reportState(STATE_UNHEALTHY)
+                self._reportAccuracy(0)
         except Exception as e:
             logging.error(f"An error occured intializing BME688: {e}")
             self.failedToInit = True
@@ -131,6 +138,7 @@ class BME688(DriverBase):
             self.data["initialized"].value = 0
             self.data["calibrated"].value = 0
             self._reportState(STATE_UNHEALTHY)
+            self._clearAccuracyTag()
 
     """
     Measure and store the readings from the BME688.
@@ -155,6 +163,9 @@ class BME688(DriverBase):
         self.data["sIAQ"].value = bsec_data.get("static_iaq", 0.0)
         self.data["CO2-eq"].value = bsec_data.get("co2_equivalent", 0.0)
         self.data["bVOC-eq"].value = bsec_data.get("breath_voc_equivalent", 0.0)
+
+        if self.is_calibrating or not self.has_valid_calibration:
+            self._reportAccuracy(self.data["iaq_accuracy"].value)
 
     def measure(self):
         # Always check events, even if sensor isn't ready,
@@ -212,6 +223,13 @@ class BME688(DriverBase):
     def _createReporter(self) -> BalenaTagReporter | None:
         return BalenaTagReporter.from_environment()
 
+    def _createAccuracyReporter(self) -> BalenaTagReporter | None:
+        return BalenaTagReporter.from_environment(
+            tag_key=ACCURACY_TAG_KEY,
+            min_interval_seconds=ACCURACY_MIN_INTERVAL_SECONDS,
+            warn_on_missing=False,
+        )
+
     """
     Publish a calibration tag value. Reporting failures stay inside the
     reporter, so a tag problem never interrupts measurement or calibration.
@@ -229,6 +247,30 @@ class BME688(DriverBase):
                 f"Unexpected error while reporting calibration state: {type(e).__name__}"
             )
 
+    def _reportAccuracy(self, accuracy: int) -> None:
+        reporter = self.accuracy_reporter
+        if reporter is None:
+            return
+
+        try:
+            reporter.set_state(str(int(accuracy)))
+        except Exception as e:
+            logging.error(
+                f"Unexpected error while reporting IAQ accuracy: {type(e).__name__}"
+            )
+
+    def _clearAccuracyTag(self) -> None:
+        reporter = self.accuracy_reporter
+        if reporter is None:
+            return
+
+        try:
+            reporter.clear_state(retire=True)
+        except Exception as e:
+            logging.error(
+                f"Unexpected error while clearing IAQ accuracy tag: {type(e).__name__}"
+            )
+
     """
     Report the outcome of one calibration run unless a newer run already owns
     the calibration state.
@@ -240,7 +282,11 @@ class BME688(DriverBase):
                 return
             healthy = saved or self.has_valid_calibration
 
-        self._reportState(STATE_CALIBRATED if healthy else STATE_UNHEALTHY)
+        if healthy:
+            self._reportState(STATE_CALIBRATED)
+            self._clearAccuracyTag()
+        else:
+            self._reportState(STATE_UNHEALTHY)
 
     """
     True while this run is still the one that owns calibration state.
@@ -272,6 +318,7 @@ class BME688(DriverBase):
                     )
                     self.calibration_thread.start()
                 self._reportState(STATE_CALIBRATING)
+                self._reportAccuracy(self.data["iaq_accuracy"].value)
             calibrate_event.clear()
 
         if self.getEvent("STOP_CALIBRATION").is_set():
@@ -471,7 +518,9 @@ class BME688(DriverBase):
 
     def kill(self):
         reporter = self.tag_reporter
+        accuracy_reporter = self.accuracy_reporter
         self.tag_reporter = None
+        self.accuracy_reporter = None
         self.sensor = None
 
         if reporter is not None:
@@ -479,6 +528,12 @@ class BME688(DriverBase):
                 reporter.close()
             except Exception as e:
                 logging.error(f"Calibration state reporter did not shut down: {e}")
+
+        if accuracy_reporter is not None:
+            try:
+                accuracy_reporter.close()
+            except Exception as e:
+                logging.error(f"IAQ accuracy reporter did not shut down: {e}")
 
     """
     Read the calibration curve for the BME688 sensor

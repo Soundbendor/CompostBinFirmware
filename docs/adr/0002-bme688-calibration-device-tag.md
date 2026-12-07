@@ -19,7 +19,7 @@ Constraints that shaped the decision:
 
 ## Decision
 
-The BME688 driver publishes a single device tag, `BME688_CALIBRATED_STATE`, through a small reporter that owns one worker thread.
+The BME688 driver publishes `BME688_CALIBRATED_STATE` through a small reporter that owns one worker thread, and during burn-in/calibration also publishes `BME688_IAQ_ACCURACY` (`"0"`–`"3"`) through a second `BalenaTagReporter` instance with a 60-second coalesce window (`ACCURACY_MIN_INTERVAL_SECONDS = 60.0`) after the immediate initial write. Once the device is `CALIBRATED` (on startup or after calibration finishes) or if initialization fails, the driver calls `clear_state(retire=True)` to remove `BME688_IAQ_ACCURACY` immediately and terminate the accuracy worker thread so calibrated bins perform zero accuracy polling or API calls.
 
 | Condition | Tag value |
 | --- | --- |

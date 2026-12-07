@@ -155,6 +155,31 @@ class RecordingReporter:
         self.closed = True
 
 
+class RecordingAccuracyReporter:
+    """
+    Stands in for the IAQ accuracy BalenaTagReporter and records set/clear calls.
+    """
+
+    instances = []
+
+    def __init__(self):
+        self.states = []
+        self.clear_calls = []
+        self.closed = False
+        RecordingAccuracyReporter.instances.append(self)
+
+    def set_state(self, state):
+        self.states.append(state)
+        return True
+
+    def clear_state(self, *, retire=False):
+        self.clear_calls.append(retire)
+        return True
+
+    def close(self):
+        self.closed = True
+
+
 class StepClock:
     """
     Stands in for the driver's time() so the 24 hour completion window is
@@ -208,6 +233,18 @@ def reporter_fixture():
     RecordingReporter.instances = []
     with patch.object(BME688, "_createReporter", lambda self: RecordingReporter()):
         yield RecordingReporter
+
+
+@pytest.fixture(name="accuracy_reporter")
+def accuracy_reporter_fixture():
+    """
+    Replace the openBalena IAQ accuracy reporter with a recording double.
+    """
+    RecordingAccuracyReporter.instances = []
+    with patch.object(
+        BME688, "_createAccuracyReporter", lambda self: RecordingAccuracyReporter()
+    ):
+        yield RecordingAccuracyReporter
 
 
 @pytest.fixture(name="data_dir")
@@ -807,12 +844,15 @@ def test_missing_openbalena_configuration_only_disables_reporting(data_dir, capl
         driver._reportState(STATE_CALIBRATED)
 
     assert driver.tag_reporter is None
+    assert driver.accuracy_reporter is None
     assert driver.data["initialized"].value == 1
     assert driver.data["calibrated"].value == 0
-    assert any(
-        "device-tag reporting is disabled" in record.message
+    warnings = [
+        record
         for record in caplog.records
-    )
+        if "device-tag reporting is disabled" in record.message
+    ]
+    assert len(warnings) == 1
 
 
 def test_calibration_updates_shared_sensor_data_without_measure_stealing_samples(
@@ -890,14 +930,101 @@ def test_empty_bsec_dict_during_calibration_warmup_does_not_zero_shared_data(
     assert driver2.data["calibrated"].value == 0
 
 
-def test_kill_closes_the_reporter(reporter, data_dir):
+def test_kill_closes_the_reporter(reporter, accuracy_reporter, data_dir):
     driver = build_driver()
     driver.initialize()
 
     driver.kill()
 
     assert reporter.instances[0].closed is True
+    assert accuracy_reporter.instances[0].closed is True
     assert driver.tag_reporter is None
+    assert driver.accuracy_reporter is None
+
+
+def test_calibrated_startup_removes_accuracy_tag_and_does_not_poll_in_measure(
+    reporter, accuracy_reporter, data_dir
+):
+    write_state(data_dir, str(SYNTHETIC_STATE))
+    driver = build_driver()
+    driver.initialize()
+
+    assert reporter.instances[0].states == [STATE_CALIBRATED]
+    assert accuracy_reporter.instances[0].states == []
+    assert accuracy_reporter.instances[0].clear_calls == [True]
+
+    # Normal measurements on a calibrated bin never re-publish the accuracy tag.
+    driver.sensor.bsec_data = {**SYNTHETIC_READING, "iaq_accuracy": 2}
+    driver.measure()
+    driver.sensor.bsec_data = {**SYNTHETIC_READING, "iaq_accuracy": 3}
+    driver.measure()
+
+    assert accuracy_reporter.instances[0].states == []
+    assert accuracy_reporter.instances[0].clear_calls == [True]
+
+
+def test_uncalibrated_burnin_publishes_accuracy_then_removes_tag_on_completion(
+    reporter, accuracy_reporter, data_dir
+):
+    driver = build_driver()
+    driver.initialize()
+
+    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+    assert accuracy_reporter.instances[0].states == ["0"]
+    assert accuracy_reporter.instances[0].clear_calls == []
+
+    # Simulate progression 0 -> 1 -> 2 -> 3 across calibration samples.
+    progression = [
+        {**SYNTHETIC_READING, "iaq_accuracy": 1},
+        {**SYNTHETIC_READING, "iaq_accuracy": 2},
+        {**SYNTHETIC_READING, "iaq_accuracy": 3},
+    ]
+    driver.sensor.get_bsec_data = Mock(side_effect=progression)
+    driver.calibration_wakeup = BoundedWakeup(driver, limit=10)
+
+    run_calibration_loop(driver)
+
+    assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_CALIBRATED]
+    assert accuracy_reporter.instances[0].states == ["0", "1", "2", "3"]
+    assert accuracy_reporter.instances[0].clear_calls == [True]
+
+    # Post-calibration measure() no longer publishes accuracy updates.
+    driver.sensor.get_bsec_data = Mock(
+        return_value={**SYNTHETIC_READING, "iaq_accuracy": 2}
+    )
+    driver.measure()
+    assert accuracy_reporter.instances[0].states == ["0", "1", "2", "3"]
+
+
+def test_failed_initialization_removes_accuracy_tag(
+    reporter, accuracy_reporter, data_dir
+):
+    driver = build_driver()
+
+    with patch.object(FakeBME68X, "__init__", raise_unavailable):
+        driver.initialize()
+
+    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+    assert accuracy_reporter.instances[0].states == []
+    assert accuracy_reporter.instances[0].clear_calls == [True]
+
+
+def test_interrupted_recalibration_with_prior_valid_curve_removes_accuracy_tag(
+    reporter, accuracy_reporter, data_dir
+):
+    write_state(data_dir, str(SYNTHETIC_STATE))
+    driver = build_driver()
+    driver.initialize()
+
+    assert accuracy_reporter.instances[0].clear_calls == [True]
+
+    with patch.object(driver, "_saveState") as save_state:
+        driver.is_calibrating = False
+        driver._run_calibration_thread(generation=driver.calibration_generation)
+
+    assert save_state.call_count == 0
+    assert reporter.instances[0].states == [STATE_CALIBRATED, STATE_CALIBRATED]
+    assert accuracy_reporter.instances[0].clear_calls == [True, True]
 
 
 if __name__ == "__main__":

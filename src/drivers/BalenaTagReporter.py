@@ -15,8 +15,9 @@ from time import monotonic
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-# Cross-repository contract: dashboards and fleet queries read this exact name.
+# Cross-repository contract: dashboards and fleet queries read these exact names.
 TAG_KEY = "BME688_CALIBRATED_STATE"
+ACCURACY_TAG_KEY = "BME688_IAQ_ACCURACY"
 
 STATE_UNHEALTHY = "UNHEALTHY"
 STATE_CALIBRATING = "CALIBRATING"
@@ -33,10 +34,14 @@ REQUIRED_VARIABLES = (API_URL_VARIABLE, API_KEY_VARIABLE, DEVICE_UUID_VARIABLE)
 SDK_TIMEOUT_MILLISECONDS = "5000"
 SDK_TIMEOUT_SECONDS = 5.0
 
+ACCURACY_MIN_INTERVAL_SECONDS = 60.0
 RETRY_INITIAL_DELAY_SECONDS = 5.0
 RETRY_MAX_DELAY_SECONDS = 300.0
 LOG_THROTTLE_SECONDS = 60.0
 SHUTDOWN_TIMEOUT_SECONDS = 10.0
+
+_UNSET = object()
+_REMOVE_TAG = object()
 
 
 def _balena_host_from_api_url(api_url: str) -> str | None:
@@ -150,26 +155,42 @@ class BalenaTagReporter:
         device_uuid: str,
         client_factory: Callable[[], Any],
         clock: Callable[[], float] = monotonic,
+        min_interval_seconds: float = 0.0,
     ):
         self._tag_key = tag_key
         self._device_uuid = device_uuid
         self._client_factory = client_factory
         self._clock = clock
+        self._min_interval_seconds = max(float(min_interval_seconds), 0.0)
 
         self._condition = threading.Condition()
-        self._desired_state: str | None = None
-        self._in_flight_state: str | None = None
+        self._desired_state: Any = _UNSET
+        self._in_flight_state: Any = _UNSET
         # Never acknowledged in this process, so startup always republishes.
-        self._acknowledged_state: str | None = None
+        self._acknowledged_state: Any = _UNSET
         self._sequence = 0
         self._stopping = False
+        self._retire_when_settled = False
+        self._worker_exited = False
         self._client_instance: Any | None = None
         self._last_failure_log: float | None = None
+        self._last_write_time: float | None = None
 
-        self._worker = threading.Thread(
-            target=self._run, name="balena-tag-reporter", daemon=True
+        self._worker = self._start_worker()
+
+    def _start_worker(self) -> threading.Thread:
+        worker = threading.Thread(
+            target=self._run,
+            name=f"balena-tag-reporter-{self._tag_key.lower()}",
+            daemon=True,
         )
-        self._worker.start()
+        worker.start()
+        return worker
+
+    def _ensure_worker_locked(self) -> None:
+        if self._worker_exited or not self._worker.is_alive():
+            self._worker_exited = False
+            self._worker = self._start_worker()
 
     """
     Build a reporter from the service environment, or return None and warn once
@@ -183,6 +204,8 @@ class BalenaTagReporter:
         environ: dict | None = None,
         client_factory: Callable[[], Any] | None = None,
         clock: Callable[[], float] = monotonic,
+        min_interval_seconds: float = 0.0,
+        warn_on_missing: bool = True,
     ) -> "BalenaTagReporter | None":
         source = os.environ if environ is None else environ
         values = {
@@ -191,18 +214,20 @@ class BalenaTagReporter:
         missing = [name for name, value in values.items() if not value]
 
         if missing:
-            logging.warning(
-                "Balena device-tag reporting is disabled; missing configuration: %s",
-                ", ".join(missing),
-            )
+            if warn_on_missing:
+                logging.warning(
+                    "Balena device-tag reporting is disabled; missing configuration: %s",
+                    ", ".join(missing),
+                )
             return None
 
         api_host = _balena_host_from_api_url(values[API_URL_VARIABLE])
         if api_host is None:
-            logging.warning(
-                "Balena device-tag reporting is disabled; %s is not a usable API address",
-                API_URL_VARIABLE,
-            )
+            if warn_on_missing:
+                logging.warning(
+                    "Balena device-tag reporting is disabled; %s is not a usable API address",
+                    API_URL_VARIABLE,
+                )
             return None
 
         api_key = values[API_KEY_VARIABLE]
@@ -215,6 +240,7 @@ class BalenaTagReporter:
             device_uuid=values[DEVICE_UUID_VARIABLE],
             client_factory=factory,
             clock=clock,
+            min_interval_seconds=min_interval_seconds,
         )
 
     @property
@@ -224,7 +250,16 @@ class BalenaTagReporter:
     @property
     def acknowledged_state(self) -> str | None:
         with self._condition:
-            return self._acknowledged_state
+            return (
+                self._acknowledged_state
+                if isinstance(self._acknowledged_state, str)
+                else None
+            )
+
+    @property
+    def is_worker_alive(self) -> bool:
+        with self._condition:
+            return not self._worker_exited and self._worker.is_alive()
 
     """
     Queue a state for publication without contacting openBalena.
@@ -233,10 +268,10 @@ class BalenaTagReporter:
     update was suppressed as an acknowledged or already queued duplicate.
     """
 
-    def _current_target_state(self) -> str | None:
-        if self._desired_state is not None:
+    def _current_target_state(self) -> Any:
+        if self._desired_state is not _UNSET:
             return self._desired_state
-        if self._in_flight_state is not None:
+        if self._in_flight_state is not _UNSET:
             return self._in_flight_state
         return self._acknowledged_state
 
@@ -248,7 +283,33 @@ class BalenaTagReporter:
                 return False
 
             self._desired_state = state
+            self._retire_when_settled = False
             self._sequence += 1
+            self._ensure_worker_locked()
+            self._condition.notify_all()
+            return True
+
+    """
+    Queue removal of the device tag without contacting openBalena.
+
+    When retire is True, the worker thread exits cleanly once the removal is
+    acknowledged (and no newer state has been queued).
+    """
+
+    def clear_state(self, *, retire: bool = False) -> bool:
+        with self._condition:
+            if self._stopping:
+                return False
+            if self._current_target_state() is _REMOVE_TAG:
+                if retire and not self._retire_when_settled:
+                    self._retire_when_settled = True
+                    self._condition.notify_all()
+                return False
+
+            self._desired_state = _REMOVE_TAG
+            self._retire_when_settled = retire
+            self._sequence += 1
+            self._ensure_worker_locked()
             self._condition.notify_all()
             return True
 
@@ -262,49 +323,87 @@ class BalenaTagReporter:
         with self._condition:
             self._stopping = True
             self._condition.notify_all()
+            worker = self._worker
 
-        if self._worker.is_alive() and threading.current_thread() is not self._worker:
-            self._worker.join(timeout)
+        if worker.is_alive() and threading.current_thread() is not worker:
+            worker.join(timeout)
 
     def _run(self) -> None:
         while True:
             with self._condition:
-                while self._desired_state is None and not self._stopping:
+                while (
+                    self._desired_state is _UNSET
+                    and not self._stopping
+                    and not self._retire_when_settled
+                ):
                     self._condition.wait()
-                if self._stopping:
+                if self._stopping or (
+                    self._desired_state is _UNSET and self._retire_when_settled
+                ):
+                    self._worker_exited = True
                     return
                 state = self._desired_state
-                self._desired_state = None
+                self._desired_state = _UNSET
                 self._in_flight_state = state
                 sequence = self._sequence
 
             self._publish_until_settled(state, sequence)
 
-    def _publish_until_settled(self, state: str, sequence: int) -> None:
+    def _wait_for_min_interval(self, sequence: int) -> bool:
+        with self._condition:
+            if self._min_interval_seconds <= 0.0 or self._last_write_time is None:
+                return not self._stopping and self._sequence == sequence
+
+            deadline = self._last_write_time + self._min_interval_seconds
+            while (
+                not self._stopping
+                and self._sequence == sequence
+                and self._clock() < deadline
+            ):
+                self._condition.wait(timeout=max(deadline - self._clock(), 0.0))
+
+            return not self._stopping and self._sequence == sequence
+
+    def _publish_until_settled(self, state: Any, sequence: int) -> None:
+        if state is not _REMOVE_TAG and not self._wait_for_min_interval(sequence):
+            with self._condition:
+                self._in_flight_state = _UNSET
+            return
+
         delay = RETRY_INITIAL_DELAY_SECONDS
 
         while True:
             try:
-                self._client().models.device.tags.set(
-                    self._device_uuid, self._tag_key, state
-                )
+                if state is _REMOVE_TAG:
+                    self._client().models.device.tags.remove(
+                        self._device_uuid, self._tag_key
+                    )
+                else:
+                    self._client().models.device.tags.set(
+                        self._device_uuid, self._tag_key, state
+                    )
             except Exception as error:
                 self._log_failure(error)
                 delay = self._wait_before_retry(delay, sequence)
                 if delay is None:
                     with self._condition:
-                        self._in_flight_state = None
+                        self._in_flight_state = _UNSET
                     return
                 continue
 
+            now = self._clock()
             with self._condition:
-                self._in_flight_state = None
+                self._in_flight_state = _UNSET
+                self._last_write_time = None if state is _REMOVE_TAG else now
                 # A newer state arrived while this request was in flight, so the
                 # response cannot be treated as the current published value.
                 if not self._stopping and self._sequence == sequence:
                     self._acknowledged_state = state
 
-            logging.info("Reported Balena device tag %s=%s", self._tag_key, state)
+            if state is _REMOVE_TAG:
+                logging.info("Removed Balena device tag %s", self._tag_key)
+            else:
+                logging.info("Reported Balena device tag %s=%s", self._tag_key, state)
             return
 
     """

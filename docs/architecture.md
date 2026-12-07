@@ -53,9 +53,11 @@ The names `ThreadedDriver` and `proccessList` are historical: these workers are 
 
 The exact external contract is documented in [the scan upload protocol](protocols/scan-upload.md).
 
-## BME688 calibration tag
+## BME688 calibration tags
 
-The BME688 process publishes one openBalena device tag, `BME688_CALIBRATED_STATE`, with the values `UNHEALTHY`, `CALIBRATING`, and `CALIBRATED`. The value is the latest reported state, not an event history and not a heartbeat.
+The BME688 process publishes `BME688_CALIBRATED_STATE` with the values `UNHEALTHY`, `CALIBRATING`, and `CALIBRATED`. The value is the latest reported state, not an event history and not a heartbeat.
+
+While a device is uncalibrated or actively calibrating (`is_calibrating or not has_valid_calibration`), the driver also publishes `BME688_IAQ_ACCURACY` (`"0"`–`"3"`) on changes, coalescing rapid bursts to at most one update every 60 seconds after the immediate initial write. Once the device reaches `CALIBRATED` (either on calibrated startup, after 24-hour calibration completes, or when an interrupted re-calibration falls back to a prior valid curve) or if initialization fails, the driver removes `BME688_IAQ_ACCURACY` and retires the accuracy worker thread so calibrated bins do zero accuracy polling or API writes.
 
 | Condition | Tag value |
 | --- | --- |

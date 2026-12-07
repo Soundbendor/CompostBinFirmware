@@ -11,6 +11,8 @@ import time
 import pytest
 
 from drivers.BalenaTagReporter import (
+    ACCURACY_MIN_INTERVAL_SECONDS,
+    ACCURACY_TAG_KEY,
     API_KEY_VARIABLE,
     API_URL_VARIABLE,
     DEVICE_UUID_VARIABLE,
@@ -62,11 +64,12 @@ class AdvancingClock:
 
 
 class FakeTagResource:
-    def __init__(self, calls, failures, hold, entered):
+    def __init__(self, calls, failures, hold, entered, removals=None):
         self._calls = calls
         self._failures = failures
         self._hold = hold
         self._entered = entered
+        self._removals = [] if removals is None else removals
 
     def set(self, device_uuid, tag_key, value):
         """Records every attempt, including the ones that fail."""
@@ -74,6 +77,15 @@ class FakeTagResource:
         if self._hold is not None:
             self._hold.wait(5.0)
         self._calls.append((device_uuid, tag_key, value))
+        if self._failures:
+            raise self._failures.pop(0)
+
+    def remove(self, device_uuid, tag_key):
+        """Records every removal attempt, including the ones that fail."""
+        self._entered.set()
+        if self._hold is not None:
+            self._hold.wait(5.0)
+        self._removals.append((device_uuid, tag_key))
         if self._failures:
             raise self._failures.pop(0)
 
@@ -94,12 +106,12 @@ class FakeClient:
     tag resource so tests can force retries and in-flight requests.
     """
 
-    def __init__(self, calls, failures=None, hold=None, entered=None):
+    def __init__(self, calls, failures=None, hold=None, entered=None, removals=None):
         failures = [] if failures is None else failures
         entered = threading.Event() if entered is None else entered
         self.entered = entered
         self.models = FakeModels(
-            FakeDevice(FakeTagResource(calls, failures, hold, entered))
+            FakeDevice(FakeTagResource(calls, failures, hold, entered, removals))
         )
 
 
@@ -527,6 +539,120 @@ def test_set_state_after_close_is_ignored(calls):
     assert reporter.set_state(STATE_CALIBRATED) is False
     time.sleep(0.1)
     assert calls == []
+
+
+def test_accuracy_tag_key_and_interval_match_contract():
+    assert ACCURACY_TAG_KEY == "BME688_IAQ_ACCURACY"
+    assert ACCURACY_MIN_INTERVAL_SECONDS == 60.0
+
+
+def test_min_interval_publishes_first_update_immediately_and_coalesces_bursts(calls):
+    reporter = BalenaTagReporter(
+        tag_key=ACCURACY_TAG_KEY,
+        device_uuid=DEVICE_UUID,
+        client_factory=lambda: FakeClient(calls),
+        min_interval_seconds=0.15,
+    )
+    try:
+        assert reporter.set_state("0") is True
+        assert wait_for(lambda: len(calls) == 1)
+
+        # Rapid transitions inside the coalesce window collapse to the latest value.
+        assert reporter.set_state("1") is True
+        assert reporter.set_state("2") is True
+        assert reporter.set_state("3") is True
+        assert wait_for(lambda: len(calls) == 2)
+        assert wait_for(lambda: reporter.acknowledged_state == "3")
+    finally:
+        reporter.close()
+
+    assert calls == [
+        (DEVICE_UUID, ACCURACY_TAG_KEY, "0"),
+        (DEVICE_UUID, ACCURACY_TAG_KEY, "3"),
+    ]
+
+
+def test_clear_state_with_retire_bypasses_min_interval_removes_tag_and_exits_worker(
+    calls,
+):
+    removals = []
+    reporter = BalenaTagReporter(
+        tag_key=ACCURACY_TAG_KEY,
+        device_uuid=DEVICE_UUID,
+        client_factory=lambda: FakeClient(calls, removals=removals),
+        min_interval_seconds=ACCURACY_MIN_INTERVAL_SECONDS,
+    )
+    try:
+        assert reporter.set_state("0") is True
+        assert wait_for(lambda: len(calls) == 1)
+
+        started = time.monotonic()
+        assert reporter.clear_state(retire=True) is True
+        assert wait_for(lambda: len(removals) == 1)
+        assert time.monotonic() - started < 2.0
+        assert wait_for(lambda: not reporter.is_worker_alive)
+        assert reporter.acknowledged_state is None
+
+        # Duplicate clear_state is suppressed once removal is acknowledged.
+        assert reporter.clear_state(retire=True) is False
+        assert len(removals) == 1
+    finally:
+        reporter.close()
+
+    assert removals == [(DEVICE_UUID, ACCURACY_TAG_KEY)]
+
+
+def test_set_state_restarts_retired_worker(calls):
+    removals = []
+    reporter = BalenaTagReporter(
+        tag_key=ACCURACY_TAG_KEY,
+        device_uuid=DEVICE_UUID,
+        client_factory=lambda: FakeClient(calls, removals=removals),
+    )
+    try:
+        assert reporter.clear_state(retire=True) is True
+        assert wait_for(lambda: len(removals) == 1)
+        assert wait_for(lambda: not reporter.is_worker_alive)
+
+        assert reporter.set_state("2") is True
+        assert wait_for(lambda: len(calls) == 1)
+        assert wait_for(lambda: reporter.acknowledged_state == "2")
+        assert reporter.is_worker_alive is True
+    finally:
+        reporter.close()
+
+    assert calls == [(DEVICE_UUID, ACCURACY_TAG_KEY, "2")]
+
+
+def test_clear_state_retries_failures_before_retiring(calls):
+    removals = []
+    failures = [RuntimeError("offline"), RuntimeError("still offline")]
+    reporter = BalenaTagReporter(
+        tag_key=ACCURACY_TAG_KEY,
+        device_uuid=DEVICE_UUID,
+        client_factory=lambda: FakeClient(calls, failures=failures, removals=removals),
+        clock=AdvancingClock(),
+    )
+    try:
+        assert reporter.clear_state(retire=True) is True
+        assert wait_for(lambda: len(removals) == 3)
+        assert wait_for(lambda: not reporter.is_worker_alive)
+    finally:
+        reporter.close()
+
+    assert removals == [(DEVICE_UUID, ACCURACY_TAG_KEY)] * 3
+
+
+def test_from_environment_warn_on_missing_false_emits_no_warnings(caplog):
+    with caplog.at_level("WARNING"):
+        reporter = BalenaTagReporter.from_environment(
+            tag_key=ACCURACY_TAG_KEY,
+            environ={},
+            warn_on_missing=False,
+        )
+
+    assert reporter is None
+    assert caplog.records == []
 
 
 if __name__ == "__main__":
