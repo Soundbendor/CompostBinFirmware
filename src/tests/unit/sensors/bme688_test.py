@@ -4,6 +4,7 @@ available on a workstation, so it is replaced by a fake that records how the
 driver constructed it. All values are synthetic.
 """
 
+import struct
 import sys
 import threading
 import time
@@ -17,6 +18,10 @@ from drivers.BalenaTagReporter import (
     STATE_CALIBRATED,
     STATE_CALIBRATING,
     STATE_UNHEALTHY,
+)
+from drivers.sensors.bme688_bsec_config import (
+    BSEC_CONFIG_33V_3S_4D,
+    BSEC_CONFIG_BLOB_LENGTH,
 )
 
 CALIBRATION_SECONDS = 24 * 3600
@@ -44,25 +49,51 @@ class FakeBME68X:
     def __init__(self, i2c_address, debug_mode):
         self.i2c_address = i2c_address
         self.debug_mode = debug_mode
+        self.call_order = []
+        self.set_bsec_conf_calls = []
         self.set_bsec_state_calls = []
         self.set_sample_rate_calls = []
         self.get_bsec_state_calls = 0
         # Overridable behaviour for failure-path tests.
+        self.set_bsec_conf_result = BSEC_OK
+        self.set_bsec_conf_error = None
         self.set_bsec_state_result = BSEC_OK
         self.set_sample_rate_result = BSEC_OK
         self.set_bsec_state_error = None
+        self._configured_lp = False
         self.bsec_data = dict(SYNTHETIC_READING)
         FakeBME68X.instances.append(self)
 
+    def set_bsec_conf(self, conf):
+        self.call_order.append("set_bsec_conf")
+        self.set_bsec_conf_calls.append(conf)
+        if not isinstance(conf, list) or len(conf) != BSEC_CONFIG_BLOB_LENGTH:
+            raise RuntimeError(
+                "Argument must be list of BSEC_MAX_PROPERTY_BLOB_SIZE integers"
+            )
+        if self.set_bsec_conf_error is not None:
+            raise self.set_bsec_conf_error
+        if self.set_bsec_conf_result == BSEC_OK:
+            self._configured_lp = True
+        return self.set_bsec_conf_result
+
     def set_bsec_state(self, state):
+        self.call_order.append("set_bsec_state")
         self.set_bsec_state_calls.append(state)
         if self.set_bsec_state_error is not None:
             raise self.set_bsec_state_error
         return self.set_bsec_state_result
 
     def set_sample_rate(self, sample_rate):
+        self.call_order.append("set_sample_rate")
         self.set_sample_rate_calls.append(sample_rate)
-        return self.set_sample_rate_result
+        if self.set_sample_rate_result != BSEC_OK:
+            return self.set_sample_rate_result
+        if not self._configured_lp:
+            # Mirrors BSEC_W_SU_SAMPLERATEMISMATCH when LP is subscribed
+            # against BSEC's default ULP configuration.
+            return 14
+        return BSEC_OK
 
     def get_bsec_state(self):
         self.get_bsec_state_calls += 1
@@ -410,6 +441,66 @@ def test_calibration_restoration_exception_reports_unhealthy(reporter, data_dir)
 
     assert driver.data["calibrated"].value == 0
     assert reporter.instances[1].states == [STATE_UNHEALTHY]
+
+
+def test_bsec_33v_lp_config_matches_vendored_artifact():
+    repo_root = Path(__file__).resolve().parents[4]
+    config_path = (
+        repo_root
+        / "bme68x-python-library-bsec2.6.1.0"
+        / "bsec2-6-1-0_generic_release"
+        / "algo"
+        / "bsec_IAQ_Sel"
+        / "config"
+        / "bme688"
+        / "bme688_sel_33v_3s_4d"
+        / "bsec_selectivity.config"
+    )
+    raw = config_path.read_bytes()
+    header_length = struct.unpack("<I", raw[:4])[0]
+
+    assert header_length == BSEC_CONFIG_BLOB_LENGTH
+    assert list(raw[4:]) == list(BSEC_CONFIG_33V_3S_4D)
+
+
+def test_bsec_config_is_applied_before_state_and_sample_rate(reporter, data_dir):
+    write_state(data_dir, str(SYNTHETIC_STATE))
+    driver = build_driver()
+
+    driver.initialize()
+
+    assert driver.sensor.set_bsec_conf_calls == [list(BSEC_CONFIG_33V_3S_4D)]
+    assert driver.sensor.call_order == [
+        "set_bsec_conf",
+        "set_bsec_state",
+        "set_sample_rate",
+    ]
+    assert driver.data["initialized"].value == 1
+    assert driver.data["calibrated"].value == 1
+    assert reporter.instances[0].states == [STATE_CALIBRATED]
+
+
+@pytest.mark.parametrize(
+    "patch_kwargs",
+    [
+        {"return_value": -33},
+        {"side_effect": RuntimeError("Could not set BSEC config")},
+    ],
+)
+def test_bsec_config_failure_prevents_successful_initialization(
+    reporter, data_dir, patch_kwargs
+):
+    write_state(data_dir, str(SYNTHETIC_STATE))
+    driver = build_driver()
+
+    with patch.object(FakeBME68X, "set_bsec_conf", **patch_kwargs):
+        driver.initialize()
+
+    assert driver.failedToInit is True
+    assert driver.data["initialized"].value == 0
+    assert driver.data["calibrated"].value == 0
+    assert driver.has_valid_calibration is False
+    assert reporter.instances[0].states == [STATE_UNHEALTHY]
 
 
 def test_sample_rate_failure_prevents_successful_initialization(reporter, data_dir):

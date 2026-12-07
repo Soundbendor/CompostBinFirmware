@@ -19,6 +19,10 @@ from drivers.BalenaTagReporter import (
     STATE_UNHEALTHY,
     BalenaTagReporter,
 )
+from drivers.sensors.bme688_bsec_config import (
+    BSEC_CONFIG_33V_3S_4D,
+    BSEC_CONFIG_BLOB_LENGTH,
+)
 from multiprocessing import Value, Event
 
 # BSEC_OK from the vendored bsec_datatypes.h
@@ -45,6 +49,7 @@ class BME688(DriverBase):
         self.parallel_mode = bme_cnst.BME68X_PARALLEL_MODE
         self.temp_prof = [320, 100, 100, 100, 200, 200, 200, 320, 320, 320]
         self.dur_prof = [5, 2, 10, 30, 5, 5, 5, 5, 5, 5]
+        self.bsec_config = BSEC_CONFIG_33V_3S_4D
         self.calibration_file = "bme688_state.txt"
         self.debug_mode = self._readDebugMode()
         self.events = {"CALIBRATE": Event(), "STOP_CALIBRATION": Event()}
@@ -98,6 +103,9 @@ class BME688(DriverBase):
             # self.sensor.set_heatr_conf(
             #     self.heater_status, self.temp_prof, self.dur_prof, self.parallel_mode
             # )
+
+            if not self._configureBsec():
+                raise RuntimeError("BSEC rejected the sensor configuration")
 
             # read config file
             state_int = self._readState(self.calibration_file)
@@ -306,6 +314,34 @@ class BME688(DriverBase):
             return False
 
         self.has_valid_calibration = True
+        return True
+
+    """
+    Configure the BSEC algorithm with the matching 3.3V LP configuration blob,
+    returning False when the native extension rejects it.
+    """
+
+    def _configureBsec(self) -> bool:
+        if len(self.bsec_config) != BSEC_CONFIG_BLOB_LENGTH:
+            logging.error(
+                "BME688 BSEC config holds %d bytes, expected %d",
+                len(self.bsec_config),
+                BSEC_CONFIG_BLOB_LENGTH,
+            )
+            return False
+
+        try:
+            result = self.sensor.set_bsec_conf(list(self.bsec_config))
+        except Exception as e:
+            logging.error(f"BME688 BSEC configuration failed: {e}")
+            return False
+
+        if result != BSEC_OK:
+            logging.error(
+                "BME688 BSEC configuration failed: native status %s", result
+            )
+            return False
+
         return True
 
     """
