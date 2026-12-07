@@ -815,6 +815,81 @@ def test_missing_openbalena_configuration_only_disables_reporting(data_dir, capl
     )
 
 
+def test_calibration_updates_shared_sensor_data_without_measure_stealing_samples(
+    reporter, data_dir
+):
+    driver = build_driver()
+    driver.initialize()
+
+    sample_delivered = threading.Event()
+    caller_threads = []
+    remaining = [dict(SYNTHETIC_READING)]
+
+    def destructive_get_bsec_data():
+        caller_threads.append(threading.current_thread())
+        if remaining:
+            sample_delivered.set()
+            return remaining.pop(0)
+        return None
+
+    driver.sensor.get_bsec_data = destructive_get_bsec_data
+
+    start_calibration(driver)
+    worker = driver.calibration_thread
+    assert worker is not None
+
+    # Calling measure() while calibration is active must not steal BSEC samples.
+    for _ in range(5):
+        driver.measure()
+
+    assert sample_delivered.wait(5.0)
+    assert wait_for(lambda: driver.data["temperature(c)"].value == 19.61)
+    assert driver.data["pressure(kpa)"].value == pytest.approx(102.096)
+    assert driver.data["CO2-eq"].value == 500.0
+    assert driver.data["iaq_accuracy"].value == 3
+    assert all(t is worker for t in caller_threads)
+
+    # STOP_CALIBRATION must still be processed by measure(), and polling must resume after exit.
+    driver.getEvent("STOP_CALIBRATION").set()
+    driver.measure()
+    worker.join(5.0)
+    assert driver.calibration_thread is None
+
+    updated = {**SYNTHETIC_READING, "temperature": 23.45}
+    remaining.append(updated)
+    driver.measure()
+    assert driver.data["temperature(c)"].value == 23.45
+
+
+def test_empty_bsec_dict_during_calibration_warmup_does_not_zero_shared_data(
+    reporter, data_dir
+):
+    driver = build_driver()
+    driver.initialize()
+    driver.data["temperature(c)"].value = 21.5
+
+    driver.sensor.get_bsec_data = Mock(side_effect=[{}, {}, SYNTHETIC_READING])
+    driver.calibration_wakeup = BoundedWakeup(driver, limit=10)
+
+    run_calibration_loop(driver)
+
+    assert driver.data["temperature(c)"].value == 19.61
+    assert (data_dir / "bme688_state.txt").read_text() == str(SYNTHETIC_STATE)
+
+    # If stopped while only empty {} dicts arrive, prior shared values stay intact.
+    (data_dir / "bme688_state.txt").unlink()
+    driver2 = build_driver()
+    driver2.initialize()
+    driver2.data["temperature(c)"].value = 21.5
+    driver2.sensor.get_bsec_data = Mock(return_value={})
+    driver2.calibration_wakeup = BoundedWakeup(driver2, limit=3)
+
+    run_calibration_loop(driver2)
+
+    assert driver2.data["temperature(c)"].value == 21.5
+    assert driver2.data["calibrated"].value == 0
+
+
 def test_kill_closes_the_reporter(reporter, data_dir):
     driver = build_driver()
     driver.initialize()

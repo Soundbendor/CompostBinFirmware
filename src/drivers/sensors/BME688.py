@@ -137,6 +137,25 @@ class BME688(DriverBase):
     Now uses bme68x library with BSEC 2.0 to calculate IAQ, sIAQ, CO2-eq, and bVOC-eq.
     """
 
+    def _applyReading(self, bsec_data: dict) -> None:
+        self.data["temperature(c)"].value = bsec_data.get("temperature", 0.0)
+        # raw_pressure is returned in Pa, converting to kPa
+        self.data["pressure(kpa)"].value = (
+            bsec_data.get("raw_pressure", 0.0) / 1000.0
+        )
+
+        self.data["humidity(%rh)"].value = bsec_data.get("humidity", 0.0)
+
+        # Measure gas resistance
+        self.data["gas_resistance(ohms)"].value = bsec_data.get("raw_gas", 0.0)
+
+        # BSEC metrics
+        self.data["iaq"].value = bsec_data.get("iaq", 0.0)
+        self.data["iaq_accuracy"].value = bsec_data.get("iaq_accuracy", 0)
+        self.data["sIAQ"].value = bsec_data.get("static_iaq", 0.0)
+        self.data["CO2-eq"].value = bsec_data.get("co2_equivalent", 0.0)
+        self.data["bVOC-eq"].value = bsec_data.get("breath_voc_equivalent", 0.0)
+
     def measure(self):
         # Always check events, even if sensor isn't ready,
         # but the handler must be safe.
@@ -145,31 +164,20 @@ class BME688(DriverBase):
         if self.sensor is None or self.failedToInit:
             return
 
+        if self.is_calibrating and self._calibrationWorkerActive():
+            # The active calibration worker polls get_bsec_data() and updates
+            # self.data; polling from both threads steals destructive 3s BSEC samples.
+            return
+
         try:
             with self.sensor_lock:
                 bsec_data = self.sensor.get_bsec_data()
 
-            if bsec_data is None or bsec_data == {}:
+            if not bsec_data:
                 # The sensor may not have data ready immediately
                 return
 
-            self.data["temperature(c)"].value = bsec_data.get("temperature", 0.0)
-            # raw_pressure is returned in Pa, converting to kPa
-            self.data["pressure(kpa)"].value = (
-                bsec_data.get("raw_pressure", 0.0) / 1000.0
-            )
-
-            self.data["humidity(%rh)"].value = bsec_data.get("humidity", 0.0)
-
-            # Measure gas resistance
-            self.data["gas_resistance(ohms)"].value = bsec_data.get("raw_gas", 0.0)
-
-            # BSEC metrics
-            self.data["iaq"].value = bsec_data.get("iaq", 0.0)
-            self.data["iaq_accuracy"].value = bsec_data.get("iaq_accuracy", 0)
-            self.data["sIAQ"].value = bsec_data.get("static_iaq", 0.0)
-            self.data["CO2-eq"].value = bsec_data.get("co2_equivalent", 0.0)
-            self.data["bVOC-eq"].value = bsec_data.get("breath_voc_equivalent", 0.0)
+            self._applyReading(bsec_data)
 
         except Exception as e:
             logging.error(
@@ -384,7 +392,7 @@ class BME688(DriverBase):
             # 1: Run 24hr data collection loop
             while self.is_calibrating:
                 state = None
-                while state is None and self.is_calibrating:
+                while not state and self.is_calibrating:
                     try:
                         with self.sensor_lock:
                             state = self.sensor.get_bsec_data()
@@ -405,11 +413,11 @@ class BME688(DriverBase):
                         # allow the thread to sleep, release the lock on bme688
                         self.calibration_wakeup.wait(1)
 
-                if state is None:
+                if not state:
                     break
 
-                if state:
-                    consecutive_failures = 0
+                consecutive_failures = 0
+                self._applyReading(state)
 
                 elapsed = time() - start_time
                 accuracy = state.get("iaq_accuracy", 0)
