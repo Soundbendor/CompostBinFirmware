@@ -304,17 +304,22 @@ class RequestHandler:
                     files=files,
                     data=data,
                 )
-                response_json = response.json()
-                print(f"DEBUG: {response}")
             except Exception as e:
                 logging.error(f"Exception occurred while sending API request: {e}")
                 return (False, -1, str(e))
 
-            if "status" in response_json and response_json["status"] == True:
+            try:
+                response_json = response.json()
+            except ValueError:
+                response_json = {}
+
+            if isinstance(response_json, dict) and response_json.get("status") is True:
                 logging.info("Data successfully uploaded!")
                 return (True, response.status_code, response.text)
             else:
-                logging.error("Failed to upload data to API.")
+                logging.error(
+                    "Failed to upload data to API (HTTP %s).", response.status_code
+                )
                 return (False, response.status_code, response.text)
 
     """

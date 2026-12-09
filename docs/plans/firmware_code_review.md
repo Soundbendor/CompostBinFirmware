@@ -7,13 +7,13 @@
 
 ## Executive Summary
 
-The repository has strong recent foundational work—`uv.lock`, offline `faster-whisper` model packaging, `AGENTS.md`, `tools/validate_repository.py`, and `Dockerfile.dev`. However, **production reliability, sensor accuracy/calibration, security, and balenaOS fleet operations have severe systemic gaps** that will cause field hangs, silent data corruption, SD-card wear-out, and unrecoverable OTA regressions.
+The repository has strong recent foundational work—`uv.lock`, offline `faster-whisper` model packaging, `AGENTS.md`, `tools/validate_repository.py`, and `Dockerfile.dev`. However, **production reliability, sensor accuracy/calibration, security, and balenaOS fleet operations have severe systemic gaps** that will cause field hangs, silent data corruption, offline data loss, and unrecoverable OTA regressions.
 
 ### Top 6 Systemic Risks
 
 1. **Guaranteed field deadlocks & broken shutdown:** `ThreadedDriver.kill()` shadows `multiprocessing.Process.kill()` in the parent process, `main.py` ignores `SIGTERM` (sent by balenaOS on stop/update), `DriverManager` never supervises `proc.is_alive()`, and unbounded `Event`/`Pipe.recv()` waits hang the bin permanently on any single peripheral glitch—or deterministically on any muted open-lid boot.
 2. **Broken sensor calibration & silent data corruption:** Boot-time NAU7802 taring wipes existing compost weight after every reboot/update; `PyNAU7802` returns silent `0`/`-1` on I2C errors producing huge phantom weights; BME688 has a hardcoded uncalibrated `-5 °C` offset, a dual-thread BSEC polling race, and C-wrapper bugs (missing forced-mode heater wait, `238 B` vs `4096 B` BSEC `work_buffer`, and a `set_bsec_state` segfault); MLX90640's `-273.15 °C` factory-bad pixels collapse thermal colormaps.
-3. **Offline data loss & SD-card wear-out:** `AsyncPublisher` opens `cachedData.dat` with `"w"` (non-atomic truncation), rewrites the entire file **once per second while offline (~86,400 rewrites/day)**, leaks 5 file descriptors per upload retry, crash-loops on any missing media file, and fails to truncate trailing bytes on `JSONDecodeError` recovery.
+3. **Offline data loss & FD exhaustion:** `AsyncPublisher` opens `cachedData.dat` with `"w"` (non-atomic truncation), leaks 5 file descriptors per upload retry, crash-loops on any missing media file, and fails to truncate trailing bytes on `JSONDecodeError` recovery.
 4. **Unauthenticated BLE attack surface & broken credential provisioning:** `APISetupService` mutates `os.environ` inside the `BluetoothDriver` child process only (so `AsyncPublisher` never sees provisioned keys), while permanent unauthenticated BLE advertising exposes raw `FASTAPI_KEY` (`ABC2`) and a destructive wipe (`BEF1`) that deletes `cachedData.dat`, `bme688_state.txt`, and `config.json`.
 5. **Broken USB hotplug & risky CI/CD releases:** `UDEV=on` in `deploy/docker-compose.yml` is a no-op on `ghcr.io/astral-sh/uv:python3.14-bookworm` (no `udevd`), threatening RealSense D401 and USB audio recovery; pushes to `env_modernization` overwrite production `:latest` with no digest pinning or rollback provenance.
 6. **Zero PR test execution & blind fleet observability:** `repository-checks.yml` runs zero unit tests, `make test` always exits 2 (`pytest` undeclared), `commitID` is hardcoded `None`, `diagnostics/getLogs.sh` is non-functional on balenaOS (and leaks API tokens via `curl -v`), and there is no worker watchdog or container `HEALTHCHECK`.
@@ -35,7 +35,7 @@ flowchart TD
     DM --> LID["LidSwitch (1000Hz poll, no debounce/bias, enum init bug)"]
     DM --> LED["LEDDriver (5x SPI bursts, CAMERA ack race)"]
     DM --> SND["SoundController / Mic / Speaker (unbounded amixer loop, PyAudio crash)"]
-    DM --> PUB["AsyncPublisher (non-atomic cache, 86k writes/day, FD leak, verify=False)"]
+    DM --> PUB["AsyncPublisher (non-atomic cache, FD leak, verify=False)"]
     DM --> BLE["BluetoothDriver (child-only env, unauth key leak & data wipe)"]
 
     NAU -.->|"Unlocked /dev/i2c-1 contention"| I2C["I2C Bus 1 (100 kHz kernel default)"]
@@ -160,11 +160,6 @@ flowchart TD
 - **Root Cause:** `files = [("files", open(fileNames[k], "rb")) for k in file_keys]` (`L240`) never closes the 5 file handles and runs outside the `try/except` block (`L243-253`). Repeated upload retries exhaust file descriptors (`EMFILE`), and any missing media file throws unhandled `FileNotFoundError`, killing `AsyncPublisher` permanently (and crash-looping on restart).
 - **Fix:** Open all upload files inside `with contextlib.ExitStack() as stack:` inside the `try` block; classify missing-file / 4xx schema failures as non-retryable dead-letter records instead of crashing.
 
-#### 2.5 Tight Retry Busy-Loop, Repeated Whisper Re-Transcription & ~86,400 SD-Card Rewrites/Day
-- **Files:** [AsyncPublisher.py](../../src/drivers/sensors/AsyncPublisher.py#L80-L109), [AsyncPublisher.py](../../src/drivers/sensors/AsyncPublisher.py#L153-L167)
-- **Root Cause:** Every pop from `dataQueue` unconditionally rewrites `cachedData.dat` (`L89-90`), even while offline (`L163-167`, `sleep(1)` → **~86,400 full file rewrites/day**). When `/api/health/heartbeat` succeeds (unauthenticated) while `/api/scan` returns 401/400/422/500, `self.isConnected` stays `True` and `AsyncPublisher` immediately re-runs full `faster-whisper` CPU transcription (`L95-100`) and re-uploads all 5 files with zero backoff and no dead-letter cap.
-- **Fix:** Persist state only on state transitions; cache the computed `transcription` in the record so retries never re-transcribe; implement per-item exponential backoff with jitter (`next_attempt_at`), separate retryable (5xx/429/network) from terminal (400/422/missing files) and auth-blocked (401/403) failures, and block on `dataQueue.get(timeout=...)`.
-
 #### 2.6 TLS Certificate Verification Disabled (`verify=False`) on All HTTPS Requests
 - **Files:** [helpers/\_\_init\_\_.py](../../src/helpers/__init__.py#L143), [helpers/\_\_init\_\_.py](../../src/helpers/__init__.py#L183), [helpers/\_\_init\_\_.py](../../src/helpers/__init__.py#L242)
 - **Root Cause:** `httpx.Client(verify=False)` disables certificate verification on heartbeats and scan uploads, enabling MITM theft of `FASTAPI_KEY` and household media or forged `{"status": true}` ACKs that delete local scans.
@@ -272,7 +267,7 @@ flowchart TD
 
 ### Phase 3 — Durable Offline Queue, Worker Supervision & BLE Security (1 Week)
 1. **Worker supervision & bounded IPC:** Monitor `proc.is_alive()` in `DriverManager` with backoff restarts; put strict timeouts on all event waits and `conn.poll(timeout)`; always send structured result/error envelopes on pipes; pass explicit IPC primitives instead of mutating `DriverManager.data` (fixing Python 3.14 `forkserver` pickling).
-2. **SQLite WAL offline queue:** Replace `cachedData.dat` with `/firmware/data/queue.db` (persist *before* enqueueing; cache Whisper transcription; exponential backoff + dead-lettering; commit ACK before media deletion; add disk free-space guard and startup orphan cleanup). Re-enable TLS verification (`verify=True` with optional CA bundle).
+2. **SQLite WAL offline queue:** Replace `cachedData.dat` with `/firmware/data/queue.db` (persist *before* enqueueing; commit ACK before media deletion; add disk free-space guard and startup orphan cleanup). Re-enable TLS verification (`verify=True` with optional CA bundle).
 3. **BLE & Wi-Fi hardening:** Persist provisioned API credentials in a `0600` file reloaded by `AsyncPublisher`; move NetworkManager operations to DBus (or bounded async subprocesses with `--`); enforce BLE pairing/encryption and time-bounded advertising; lock down `ABC2`/`BEF1` in coordination with the mobile app.
 
 ### Phase 4 — Lean Docker/balenaOS Packaging, CI Testing & Fleet Observability (1 Week)
