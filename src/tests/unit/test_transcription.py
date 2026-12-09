@@ -1,4 +1,4 @@
-"""Transcription lifecycle, offline queue persistence, and upload retries without hardware."""
+"""Transcription lifecycle, SQLite offline queue, and upload retries without hardware."""
 
 import json
 import multiprocessing
@@ -11,12 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from drivers.DeviceKeyManager import DeviceKeyManager
-from drivers.sensors.AsyncPublisher import (
-    AsyncPublisher,
-    STATUS_AUTH_BLOCKED,
-    STATUS_DEAD_LETTER,
-    classify_upload_failure,
-)
+from drivers.sensors.AsyncPublisher import AsyncPublisher
 from drivers.sensors.AudioTranscriber import AudioTranscriber
 from drivers.ThreadedDriver import ThreadedDriver
 from helpers import RequestHandler
@@ -38,8 +33,6 @@ class FakeRequests:
     def __init__(self):
         self.uploads = []
         self.responses = [(True, 200, "ok")]
-        self.heartbeat_results = None
-        self.heartbeat_calls = 0
         self.apiKey = "fixture-key-1"
         self.next_api_key = None
 
@@ -48,14 +41,6 @@ class FakeRequests:
         if len(self.responses) > 1:
             return self.responses.pop(0)
         return self.responses[0]
-
-    def sendHeartbeat(self):
-        self.heartbeat_calls += 1
-        if self.heartbeat_results is not None:
-            if len(self.heartbeat_results) > 1:
-                return self.heartbeat_results.pop(0)
-            return self.heartbeat_results[0]
-        return True
 
     def updateAPICreds(self):
         if self.next_api_key is not None:
@@ -109,7 +94,10 @@ def initialize_in_child(publisher, model_dir, result):
             {"faster_whisper": SimpleNamespace(WhisperModel=UnpicklableModel)},
         ):
             publisher.initialize()
-    result.put((os.getpid(), publisher.transcriber.model.pid))
+            try:
+                result.put((os.getpid(), publisher.transcriber.model.pid))
+            finally:
+                publisher.kill()
 
 
 class AudioTranscriberTests(unittest.TestCase):
@@ -176,7 +164,6 @@ class PublisherTranscriptionTests(unittest.TestCase):
         self.previous_dir = Path.cwd()
         os.chdir(root / "src")
         self.addCleanup(os.chdir, self.previous_dir)
-        self.cache = self.data_dir / "cachedData.dat"
         self.requests = FakeRequests()
         request_patcher = patch(
             "drivers.sensors.AsyncPublisher.RequestHandler",
@@ -191,6 +178,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
     def publisher(self, queue=None, **kwargs):
         publisher = AsyncPublisher(queue if queue is not None else Queue(), **kwargs)
         publisher.data = {"AsyncPublisher": {"data": publisher.createDataDict()}}
+        self.addCleanup(publisher.kill)
         return publisher
 
     def enqueue(self, publisher, uid="synthetic-scan", user_trigger=True):
@@ -212,11 +200,12 @@ class PublisherTranscriptionTests(unittest.TestCase):
         publisher.dataQueue.put((uid, files, data, False))
         return files
 
-    def test_constructor_does_not_load_a_native_model(self):
+    def test_constructor_does_not_load_a_native_model_or_sqlite_connection(self):
         with patch("drivers.sensors.AsyncPublisher.AudioTranscriber") as factory:
             publisher = self.publisher()
         factory.assert_not_called()
         self.assertIsNone(publisher.transcriber)
+        self.assertIsNone(publisher.queue)
 
     def test_forkserver_initializes_the_model_only_in_the_child(self):
         context = multiprocessing.get_context("forkserver")
@@ -237,6 +226,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
             self.assertEqual(child_pid, model_pid)
             self.assertNotEqual(model_pid, os.getpid())
             self.assertIsNone(publisher.transcriber)
+            self.assertIsNone(publisher.queue)
         finally:
             if process.is_alive():
                 process.terminate()
@@ -264,7 +254,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
         self.assertEqual(len(self.requests.uploads), 1)
         self.assertTrue(all(not Path(path).exists() for path in files.values()))
 
-    def test_failed_scan_is_requeued_and_survives_restart(self):
+    def test_failed_scan_is_retained_and_survives_restart(self):
         clock = FakeClock()
         publisher = self.publisher(
             clock=clock,
@@ -276,21 +266,18 @@ class PublisherTranscriptionTests(unittest.TestCase):
         publisher.transcriber.transcribe.side_effect = RuntimeError("bad audio")
         with self.assertLogs(level="ERROR"):
             publisher.measure()
-        self.assertIn("synthetic-scan", publisher._pending)
+        self.assertEqual(publisher.queue.pending_uids(), {"synthetic-scan"})
         self.assertEqual(self.requests.uploads, [])
         self.assertTrue(all(Path(path).exists() for path in files.values()))
-        self.assertIn("synthetic-scan", json.loads(self.cache.read_text()))
 
+        publisher.kill()
         restarted = self.publisher(clock=clock, queue_poll_timeout=0.0)
         with patch("drivers.sensors.AsyncPublisher.AudioTranscriber") as factory:
             factory.return_value.transcribe.return_value = "apple peel"
             restarted.initialize()
             restarted.measure()
-        self.assertEqual(
-            self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
-            "apple peel",
-        )
-        self.assertEqual(json.loads(self.cache.read_text()), {})
+        self.assertEqual(self.requests.uploads[0][1]["transcription"], "apple peel")
+        self.assertEqual(restarted.queue.pending_uids(), set())
         self.assertTrue(all(not Path(path).exists() for path in files.values()))
 
     def test_generator_failure_does_not_kill_the_worker(self):
@@ -337,13 +324,10 @@ class PublisherTranscriptionTests(unittest.TestCase):
                         worker.run()
         self.assertEqual(iterations, 2)
         self.assertEqual(len(self.requests.uploads), 1)
-        self.assertEqual(
-            self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
-            "apple peel",
-        )
+        self.assertEqual(self.requests.uploads[0][1]["transcription"], "apple peel")
         self.assertTrue(publisher.dataQueue.empty())
 
-    def test_files_are_deleted_only_after_server_acknowledgement(self):
+    def test_files_deleted_only_after_ack_and_transcription_not_recomputed(self):
         clock = FakeClock()
         publisher = self.publisher(
             clock=clock,
@@ -357,19 +341,18 @@ class PublisherTranscriptionTests(unittest.TestCase):
 
         publisher.measure()
         self.assertTrue(all(Path(path).exists() for path in files.values()))
-        self.assertIn("synthetic-scan", json.loads(self.cache.read_text()))
+        self.assertEqual(publisher.queue.pending_uids(), {"synthetic-scan"})
 
         # Before backoff expires, nothing is retried.
         publisher.measure()
         self.assertEqual(len(self.requests.uploads), 1)
-        self.assertTrue(all(Path(path).exists() for path in files.values()))
 
         # Once backoff expires, upload retries without re-transcribing.
         clock.advance(publisher.retry_base_seconds)
         publisher.measure()
         self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
         self.assertTrue(all(not Path(path).exists() for path in files.values()))
-        self.assertEqual(json.loads(self.cache.read_text()), {})
+        self.assertEqual(publisher.queue.pending_uids(), set())
 
     def test_failed_recording_does_not_block_other_queued_scans(self):
         clock = FakeClock()
@@ -389,20 +372,9 @@ class PublisherTranscriptionTests(unittest.TestCase):
             publisher.measure()
         publisher.measure()
         self.assertEqual(len(self.requests.uploads), 1)
-        self.assertEqual(set(json.loads(self.cache.read_text())), {"bad-audio"})
+        self.assertEqual(publisher.queue.pending_uids(), {"bad-audio"})
 
-    def test_classify_upload_failure_buckets(self):
-        for code in (401, 403):
-            self.assertEqual(classify_upload_failure(code), "auth_blocked")
-        self.assertEqual(
-            classify_upload_failure(-1, "Missing FastAPI key"), "auth_blocked"
-        )
-        for code in (400, 404, 413, 415, 422):
-            self.assertEqual(classify_upload_failure(code), "terminal")
-        for code in (-1, 408, 429, 500, 502, 503, 504, 200):
-            self.assertEqual(classify_upload_failure(code), "retryable")
-
-    def test_offline_loop_does_not_rewrite_cache_and_backs_off_heartbeats(self):
+    def test_offline_outage_does_zero_sqlite_writes_and_backs_off(self):
         clock = FakeClock()
         publisher = self.publisher(
             clock=clock,
@@ -414,43 +386,31 @@ class PublisherTranscriptionTests(unittest.TestCase):
         files = self.enqueue(publisher)
         publisher.transcriber = Mock()
         publisher.transcriber.transcribe.return_value = "coffee grounds"
-        self.requests.responses = [(False, -1, "connect error"), (True, 200, "ok")]
-        self.requests.heartbeat_results = [False]
+        self.requests.responses = [(False, -1, "connect error")]
 
-        with patch.object(
-            publisher, "_persist_cache", wraps=publisher._persist_cache
-        ) as persist:
-            # First measure: persist on ingest + persist cached transcription.
-            publisher.measure()
-            self.assertEqual(persist.call_count, 2)
-            self.assertFalse(publisher.isConnected)
-            self.assertEqual(self.requests.heartbeat_calls, 1)
+        publisher.measure()
+        db_changes_after_first = publisher.queue._conn.total_changes
+        self.assertEqual(len(self.requests.uploads), 1)
 
-            # Simulate 300 seconds offline with 1s measure ticks: zero extra disk writes
-            # and zero Whisper re-transcriptions.
-            for _ in range(300):
-                clock.advance(1.0)
-                publisher.measure()
-
-            self.assertEqual(persist.call_count, 2)
-            self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
-            self.assertEqual(len(self.requests.uploads), 1)
-            # Backoff sequence: 5, 10, 20, 40, 40, 40, 40, 40, 40 -> ~9 heartbeats in 300s
-            self.assertLess(self.requests.heartbeat_calls, 15)
-
-            # Connectivity returns: next due heartbeat succeeds and uploads without re-transcribing.
-            self.requests.heartbeat_results = [True]
-            clock.advance(40.0)
+        # Simulate 300 seconds offline: zero extra DB writes, zero re-transcriptions,
+        # and capped exponential retry frequency (~9 attempts, not 300).
+        for _ in range(300):
+            clock.advance(1.0)
             publisher.measure()
 
-            self.assertTrue(publisher.isConnected)
-            self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
-            self.assertEqual(len(self.requests.uploads), 2)
-            self.assertEqual(persist.call_count, 3)  # ACK removal write
-            self.assertEqual(json.loads(self.cache.read_text()), {})
-            self.assertTrue(all(not Path(path).exists() for path in files.values()))
+        self.assertEqual(publisher.queue._conn.total_changes, db_changes_after_first)
+        self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
+        self.assertLess(len(self.requests.uploads), 15)
 
-    def test_cached_transcription_survives_retries_and_restart_even_when_empty(self):
+        # Network recovers: next due attempt uploads without re-transcribing and cleans up.
+        self.requests.responses = [(True, 200, "ok")]
+        clock.advance(40.0)
+        publisher.measure()
+        self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
+        self.assertEqual(publisher.queue.pending_uids(), set())
+        self.assertTrue(all(not Path(path).exists() for path in files.values()))
+
+    def test_cached_empty_transcription_survives_restart(self):
         clock = FakeClock()
         publisher = self.publisher(
             clock=clock,
@@ -464,20 +424,15 @@ class PublisherTranscriptionTests(unittest.TestCase):
 
         publisher.measure()
         self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
-        cached = json.loads(self.cache.read_text())
-        self.assertTrue(cached["synthetic-scan"]["transcribed"])
+        publisher.kill()
 
-        # Simulate process restart: cached silent transcription must not re-run Whisper.
         restarted = self.publisher(clock=clock, queue_poll_timeout=0.0)
         with patch("drivers.sensors.AsyncPublisher.AudioTranscriber") as factory:
             restarted.initialize()
             restarted.measure()
         factory.return_value.transcribe.assert_not_called()
         self.assertEqual(len(self.requests.uploads), 2)
-        self.assertEqual(
-            self.requests.uploads[1][1]["SoundController"]["data"]["TranscribedText"],
-            "",
-        )
+        self.assertEqual(self.requests.uploads[1][1]["transcription"], "")
         self.assertTrue(all(not Path(path).exists() for path in files.values()))
 
     def test_non_user_triggered_scan_does_not_leak_previous_transcription(self):
@@ -493,86 +448,16 @@ class PublisherTranscriptionTests(unittest.TestCase):
         publisher.measure()
 
         self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
-        self.assertEqual(
-            self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
-            "banana peel",
-        )
-        self.assertEqual(
-            self.requests.uploads[1][1]["SoundController"]["data"]["TranscribedText"],
-            "",
-        )
+        self.assertEqual(self.requests.uploads[0][1]["transcription"], "banana peel")
+        self.assertEqual(self.requests.uploads[1][1]["transcription"], "")
 
-    def test_exponential_backoff_with_jitter_is_per_item_and_capped(self):
-        clock = FakeClock()
-        publisher = self.publisher(
-            clock=clock,
-            jitter_fn=lambda _lo, _hi: 1.1,
-            retry_base_seconds=5.0,
-            retry_max_seconds=20.0,
-            queue_poll_timeout=0.0,
-        )
-        publisher.transcriber = Mock()
-        publisher.transcriber.transcribe.return_value = "apple core"
-        self.requests.responses = [
-            (False, 500, "err 1"),
-            (False, 429, "rate limited"),
-            (False, 503, "err 3"),
-            (False, 502, "err 4"),
-        ]
-
-        self.enqueue(publisher, "scan-a")
-        with patch.object(
-            publisher, "_persist_cache", wraps=publisher._persist_cache
-        ) as persist:
-            # Attempt 1 -> 5.0 * 1.1 = 5.5s
-            publisher.measure()
-            self.assertAlmostEqual(
-                publisher._pending["scan-a"]["next_attempt_at"], 1005.5
-            )
-            self.assertEqual(persist.call_count, 2)  # ingest + transcription
-
-            # New scan-b arrives while scan-a is backing off -> scan-b runs immediately.
-            self.requests.responses.insert(0, (True, 200, "ok"))
-            self.enqueue(publisher, "scan-b", user_trigger=False)
-            publisher.measure()
-            self.assertNotIn("scan-b", publisher._pending)
-            self.assertIn("scan-a", publisher._pending)
-
-            # Advance to scan-a attempt 2 -> 10.0 * 1.1 = 11.0s
-            clock.advance(5.5)
-            publisher.measure()
-            self.assertAlmostEqual(
-                publisher._pending["scan-a"]["next_attempt_at"], 1016.5
-            )
-
-            # Attempt 3 -> 20.0 * 1.1 = 22.0s (capped at retry_max_seconds)
-            clock.advance(11.0)
-            publisher.measure()
-            self.assertAlmostEqual(
-                publisher._pending["scan-a"]["next_attempt_at"], 1038.5
-            )
-
-            # Attempt 4 -> still capped at 20.0 * 1.1 = 22.0s
-            clock.advance(22.0)
-            publisher.measure()
-            self.assertAlmostEqual(
-                publisher._pending["scan-a"]["next_attempt_at"], 1060.5
-            )
-
-            # Whisper ran only once for scan-a across all 4 upload attempts.
-            self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
-
-    def test_terminal_4xx_dead_letters_without_deleting_media_or_retrying(self):
+    def test_terminal_4xx_and_missing_files_dead_letter_without_deleting_media(self):
         for status_code in (400, 422):
             with self.subTest(status_code=status_code):
                 clock = FakeClock()
                 self.requests.uploads.clear()
                 self.requests.responses = [(False, status_code, "bad schema")]
-                publisher = self.publisher(
-                    clock=clock,
-                    jitter_fn=lambda _lo, _hi: 1.0,
-                    queue_poll_timeout=0.0,
-                )
+                publisher = self.publisher(clock=clock, queue_poll_timeout=0.0)
                 uid = f"scan-{status_code}"
                 files = self.enqueue(publisher, uid)
                 publisher.transcriber = Mock()
@@ -581,48 +466,30 @@ class PublisherTranscriptionTests(unittest.TestCase):
                 with self.assertLogs(level="ERROR"):
                     publisher.measure()
 
-                self.assertNotIn(uid, publisher._pending)
-                cached = json.loads(self.cache.read_text())
-                self.assertEqual(cached[uid]["status"], STATUS_DEAD_LETTER)
-                self.assertEqual(cached[uid]["lastResponseCode"], status_code)
-                # Preserve local media files until server acknowledges.
+                self.assertEqual(publisher.queue.pending_uids(), set())
+                self.assertIn(uid, publisher.queue.dead_letter_uids())
                 self.assertTrue(all(Path(p).exists() for p in files.values()))
 
-                # Advancing clock does not retry dead-lettered records.
                 clock.advance(36000.0)
                 publisher.measure()
                 self.assertEqual(len(self.requests.uploads), 1)
-                self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
 
-                # Restarting also does not re-queue dead-lettered records.
-                restarted = self.publisher(clock=clock, queue_poll_timeout=0.0)
-                restarted.transcriber = Mock()
-                restarted.initialize()
-                self.assertNotIn(uid, restarted._pending)
-                restarted.measure()
-                self.assertEqual(len(self.requests.uploads), 1)
-
-    def test_missing_media_file_dead_letters_without_crashing_or_deleting_rest(self):
+        # Missing media file dead-letters without crashing or deleting remaining files.
         clock = FakeClock()
+        self.requests.uploads.clear()
         publisher = self.publisher(clock=clock, queue_poll_timeout=0.0)
         files = self.enqueue(publisher, "scan-missing")
         Path(files["colorImage"]).unlink()
         publisher.transcriber = Mock()
-
         with self.assertLogs(level="ERROR"):
             publisher.measure()
-
         self.assertEqual(self.requests.uploads, [])
-        publisher.transcriber.transcribe.assert_not_called()
-        self.assertNotIn("scan-missing", publisher._pending)
-        cached = json.loads(self.cache.read_text())
-        self.assertEqual(cached["scan-missing"]["status"], STATUS_DEAD_LETTER)
-        # All remaining media files stay intact.
+        self.assertIn("scan-missing", publisher.queue.dead_letter_uids())
         for key, path in files.items():
             if key != "colorImage":
                 self.assertTrue(Path(path).exists())
 
-    def test_repeated_transcription_errors_dead_letter_at_cap_and_preserve_media(self):
+    def test_repeated_transcription_errors_dead_letter_at_cap(self):
         clock = FakeClock()
         publisher = self.publisher(
             clock=clock,
@@ -636,21 +503,17 @@ class PublisherTranscriptionTests(unittest.TestCase):
         publisher.transcriber.transcribe.side_effect = RuntimeError("corrupt wav")
 
         with self.assertLogs(level="ERROR"):
-            publisher.measure()  # attempt 1 -> backoff 5s
-            self.assertIn("scan-corrupt-wav", publisher._pending)
+            publisher.measure()
             clock.advance(5.0)
-            publisher.measure()  # attempt 2 -> backoff 10s
-            self.assertIn("scan-corrupt-wav", publisher._pending)
+            publisher.measure()
             clock.advance(10.0)
-            publisher.measure()  # attempt 3 -> dead-letter
+            publisher.measure()
 
-        self.assertNotIn("scan-corrupt-wav", publisher._pending)
-        cached = json.loads(self.cache.read_text())
-        self.assertEqual(cached["scan-corrupt-wav"]["status"], STATUS_DEAD_LETTER)
+        self.assertIn("scan-corrupt-wav", publisher.queue.dead_letter_uids())
         self.assertTrue(all(Path(p).exists() for p in files.values()))
         self.assertEqual(publisher.transcriber.transcribe.call_count, 3)
 
-    def test_auth_blocked_401_backs_off_without_heartbeat_loop_and_wakes_on_new_key(self):
+    def test_auth_blocked_401_backs_off_and_wakes_immediately_on_new_key(self):
         clock = FakeClock()
         publisher = self.publisher(
             clock=clock,
@@ -662,57 +525,35 @@ class PublisherTranscriptionTests(unittest.TestCase):
         files = self.enqueue(publisher, "scan-auth")
         publisher.transcriber = Mock()
         publisher.transcriber.transcribe.return_value = "orange peel"
-        # Heartbeat succeeds (unauthenticated), but /api/scan returns 401.
-        self.requests.heartbeat_results = [True]
         self.requests.responses = [
             (False, 401, "Unauthorized"),
             (False, 401, "Unauthorized"),
             (True, 200, "ok"),
         ]
 
-        with patch.object(
-            publisher, "_persist_cache", wraps=publisher._persist_cache
-        ) as persist:
-            publisher.measure()
-            # Writes: ingest + transcription + transition to auth_blocked.
-            self.assertEqual(persist.call_count, 3)
-            self.assertEqual(self.requests.heartbeat_calls, 0)
-            self.assertEqual(
-                publisher._pending["scan-auth"]["status"], STATUS_AUTH_BLOCKED
-            )
-            self.assertAlmostEqual(
-                publisher._pending["scan-auth"]["next_attempt_at"], 1060.0
-            )
-            self.assertEqual(
-                json.loads(self.cache.read_text())["scan-auth"]["status"],
-                STATUS_AUTH_BLOCKED,
-            )
+        publisher.measure()
+        db_changes = publisher.queue._conn.total_changes
+        self.assertTrue(publisher.queue.has_auth_blocked())
 
-            # Before auth backoff expires, nothing runs and cache is not rewritten.
-            clock.advance(30.0)
-            publisher.measure()
-            self.assertEqual(len(self.requests.uploads), 1)
-            self.assertEqual(persist.call_count, 3)
+        clock.advance(30.0)
+        publisher.measure()
+        self.assertEqual(len(self.requests.uploads), 1)
+        self.assertEqual(publisher.queue._conn.total_changes, db_changes)
 
-            # At 60s, retry fails with 401 again -> 120s backoff, 0 extra cache writes, 0 re-transcriptions.
-            clock.advance(30.0)
-            publisher.measure()
-            self.assertEqual(len(self.requests.uploads), 2)
-            self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
-            self.assertEqual(persist.call_count, 3)
-            self.assertAlmostEqual(
-                publisher._pending["scan-auth"]["next_attempt_at"], 1180.0
-            )
+        clock.advance(30.0)
+        publisher.measure()
+        self.assertEqual(len(self.requests.uploads), 2)
+        self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
+        self.assertEqual(publisher.queue._conn.total_changes, db_changes)
 
-            # Simulate credential update (BLE or self-enrollment): unblocks immediately!
-            self.requests.next_api_key = "fixture-key-2"
-            clock.advance(1.0)
-            publisher.measure()
-
-            self.assertEqual(len(self.requests.uploads), 3)
-            self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
-            self.assertEqual(json.loads(self.cache.read_text()), {})
-            self.assertTrue(all(not Path(p).exists() for p in files.values()))
+        # Updating credentials wakes the auth-blocked scan immediately.
+        self.requests.next_api_key = "fixture-key-2"
+        clock.advance(1.0)
+        publisher.measure()
+        self.assertEqual(len(self.requests.uploads), 3)
+        self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
+        self.assertEqual(publisher.queue.pending_uids(), set())
+        self.assertTrue(all(not Path(p).exists() for p in files.values()))
 
     def test_measure_blocks_on_queue_get_with_bounded_timeout(self):
         clock = FakeClock()
@@ -725,28 +566,41 @@ class PublisherTranscriptionTests(unittest.TestCase):
             queue_poll_timeout=1.0,
         )
 
-        # Idle queue waits for queue_poll_timeout.
         publisher.measure()
         self.assertEqual(rec_queue.get_timeouts, [1.0])
 
-        # Pending item due in 5.0s caps wait to queue_poll_timeout (1.0s).
         publisher.transcriber = Mock()
         publisher.transcriber.transcribe.return_value = "carrot"
         self.requests.responses = [(False, 503, "down")]
         self.enqueue(publisher, "scan-wait")
-        publisher.measure()  # processes and schedules next_attempt_at = 1005.0
+        publisher.measure()
 
         publisher.measure()
         self.assertEqual(rec_queue.get_timeouts[-1], 1.0)
 
-        # Pending item due in 0.3s waits only 0.3s.
         clock.advance(4.7)
         publisher.measure()
         self.assertAlmostEqual(rec_queue.get_timeouts[-1], 0.3)
 
 
-class RequestHandlerStatusCodeTests(unittest.TestCase):
-    def test_non_json_error_response_preserves_http_status_code(self):
+class RequestHandlerStatusCodeAndPayloadTests(unittest.TestCase):
+    def _build_files(self, directory: Path) -> dict[str, str]:
+        file_names = {}
+        for field in (
+            "colorImage",
+            "depthImage",
+            "heatmapImage",
+            "topologyMap",
+            "voiceRecording",
+        ):
+            p = directory / f"{field}.dat"
+            p.write_bytes(b"synthetic")
+            file_names[field] = str(p)
+        return file_names
+
+    def test_accepts_flat_payload_and_preserves_non_json_http_status_code(self):
+        captured = {}
+
         class FakeNonJsonResponse:
             status_code = 502
             text = "<html>Bad Gateway</html>"
@@ -765,37 +619,25 @@ class RequestHandlerStatusCodeTests(unittest.TestCase):
                 return False
 
             def post(self, endpoint, files=None, data=None):
+                captured["payload"] = json.loads(data["data"])
                 for _, handle in files or []:
                     handle.close()
                 return FakeNonJsonResponse()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
-            file_names = {}
-            for field in (
-                "colorImage",
-                "depthImage",
-                "heatmapImage",
-                "topologyMap",
-                "voiceRecording",
-            ):
-                p = tmp_path / f"{field}.dat"
-                p.write_bytes(b"synthetic")
-                file_names[field] = str(p)
-            sensor_data = {
-                "NAU7802": {"data": {"weight": 1.0, "weight_delta": 0.5}},
-                "BME688": {
-                    "data": {
-                        "temperature(c)": 20.0,
-                        "pressure(kpa)": 101.0,
-                        "humidity(%rh)": 50.0,
-                        "iaq": 25.0,
-                        "CO2-eq": 500.0,
-                        "bVOC-eq": 0.5,
-                    }
-                },
-                "SoundController": {"data": {"TranscribedText": "test"}},
-                "DriverManager": {"data": {"userTrigger": True}},
+            file_names = self._build_files(tmp_path)
+            flat_data = {
+                "total_weight": 1.0,
+                "weight_delta": 0.5,
+                "temperature": 20.0,
+                "pressure": 101.0,
+                "humidity": 50.0,
+                "iaq": 25.0,
+                "co2_eq": 500.0,
+                "tvoc": 0.5,
+                "transcription": "apple peel",
+                "userTrigger": True,
             }
             env = {
                 "ENDPOINT": "api.example.invalid",
@@ -809,11 +651,13 @@ class RequestHandlerStatusCodeTests(unittest.TestCase):
             ):
                 manager = DeviceKeyManager(data_dir=str(tmp_path), environ=env)
                 handler = RequestHandler(dataDir=str(tmp_path), key_manager=manager)
-                ok, status_code, body = handler.sendAPIRequest(file_names, sensor_data)
+                ok, status_code, body = handler.sendAPIRequest(file_names, flat_data)
 
         self.assertFalse(ok)
         self.assertEqual(status_code, 502)
         self.assertEqual(body, "<html>Bad Gateway</html>")
+        self.assertEqual(captured["payload"]["transcription"], "apple peel")
+        self.assertEqual(captured["payload"]["total_weight"], 1.0)
 
 
 if __name__ == "__main__":

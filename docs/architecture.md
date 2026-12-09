@@ -36,7 +36,8 @@ The names `ThreadedDriver` and `proccessList` are historical: these workers are 
 | `MainController` | Creates drivers, performs startup/tare behavior, coordinates a scan, calculates weight delta, and queues the payload. |
 | `DriverManager` | Creates shared data/events, starts workers, exposes events, and serializes the nested state into JSON-compatible values. |
 | Sensor drivers | Initialize hardware, update shared values, react to capture/control events, and write media under the persistent data directory. |
-| `AsyncPublisher` | Transcribes user-triggered audio, caches pending packets in `cachedData.dat`, uploads scans, and deletes acknowledged media. |
+| `AsyncPublisher` | Coordinates local Whisper transcription, `OfflineScanQueue` delivery, upload retries, and post-acknowledgement media cleanup. |
+| `OfflineScanQueue` (`src/helpers/scan_queue.py`) | Persists pending and dead-lettered scan records in SQLite WAL (`/firmware/data/queue.db`), migrates legacy `cachedData.dat` on startup, and tracks in-memory exponential backoff and auth-blocked state. |
 | `WiFiManager` and `BluetoothDriver` | Call NetworkManager commands, advertise GATT services, accept setup values, and report connection state. |
 | `RequestHandler` | Builds the server URL, reads or lazily self-enrolls API credentials via `DeviceKeyManager`, creates the multipart request, and sends heartbeat/upload requests. |
 | `DeviceKeyManager` | Resolves `FASTAPI_KEY` from the environment or `/firmware/data/api_credentials.json`, or performs one-time TLS-verified self-enrollment against `/api/auth/enroll` using `BALENA_DEVICE_UUID` and `BALENA_API_KEY` under an inter-process lock. |
@@ -48,8 +49,8 @@ The names `ThreadedDriver` and `proccessList` are historical: these workers are 
 2. Audio recording and the two camera capture events start.
 3. The controller waits for all capture events to clear and receives three filename dictionaries through pipes.
 4. After load-cell debounce, the controller snapshots the shared data and queues a packet with a generated UUID.
-5. `AsyncPublisher` writes the packet into `../data/cachedData.dat`, transcribes audio when appropriate, and sends the multipart request.
-6. On the API's success response, media and the cached entry are removed. Failed packets return to the in-memory queue.
+5. `AsyncPublisher` persists the flat scan record into `../data/queue.db` via `OfflineScanQueue`, transcribes user-triggered audio once (caching the result), and sends the multipart request.
+6. On the API's success response, `OfflineScanQueue` commits removal before local media files are deleted. Retryable and auth-blocked failures remain queued with in-memory exponential backoff; terminal 4xx/missing-file failures are dead-lettered without deleting media.
 
 The exact external contract is documented in [the scan upload protocol](protocols/scan-upload.md).
 
@@ -81,7 +82,7 @@ Reporting runs on its own worker thread inside `BalenaTagReporter`, is created d
 - `CalibrationDetails.json` supplies the NAU7802 calibration factor.
 - `/firmware/data/bme688_state.txt` stores BME688/BSEC calibration state. Completed calibrations are written to a temporary file in the same directory and moved into place atomically, so a failed write leaves the previous valid curve readable.
 - `/firmware/data/config.json` stores the muted preference.
-- `/firmware/data/cachedData.dat` stores the current offline queue.
+- `/firmware/data/queue.db` (SQLite WAL mode) stores the offline scan queue and dead-lettered records. On startup, any legacy `/firmware/data/cachedData.dat` is migrated once and removed (or quarantined to `cachedData.dat.corrupt` if malformed).
 - `/firmware/data/api_credentials.json` (`0600`) stores the device's self-enrolled or BLE-configured FastAPI key across restarts and worker processes (protected from `DebugService` cache clearing).
 
 `FASTAPI_KEY` environment variables still take precedence when present for backwards compatibility. When unset, `DeviceKeyManager` coordinates one-time enrollment across `AsyncPublisher` and `BluetoothDriver` using `/firmware/data/api_credentials.lock`.
