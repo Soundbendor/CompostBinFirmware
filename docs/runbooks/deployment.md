@@ -8,7 +8,7 @@ This runbook documents the checked-in delivery path. It does not authorize publi
 2. GitHub Actions cross-builds the Dockerfile for `linux/arm64`.
 3. The workflow publishes `ghcr.io/soundbendor/compostsense_firmware:latest` (alongside a `sha-<commit>` tag) to GHCR.
 4. `deploy/docker-compose.yml` configures Balena to consume that mutable tag.
-5. `deploy/balena.yml` records the application name and an independent version string.
+5. `deploy/balena.yml` records the application name and release semver (`version`). Bump `version` before each `balena deploy` to avoid duplicate-semver collisions and keep releases clearly labeled in `open-balena-admin`.
 
 These identifiers are not currently connected into an immutable promotion or rollback record. Treat the running fleet and image registry as external state that must be inspected before a deployment change.
 

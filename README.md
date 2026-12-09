@@ -16,6 +16,25 @@ make check
 
 The legacy host setup script has been retired.
 
+### Deploying a Fleet Update (openBalena)
+
+Pushes to `main` or `env_modernization` build and publish `ghcr.io/soundbendor/compostsense_firmware:latest` (and `sha-<commit>`) via GitHub Actions. Because openBalena does not auto-pull updated `:latest` tags, bump `version` in `deploy/balena.yml` before each release (to avoid semver collisions and keep releases identifiable in `open-balena-admin`), then trigger a fleet release from `deploy/` using `balena-cli`:
+
+```bash
+export BALENARC_BALENA_URL=compostsense.com
+balena login
+
+# Pull the latest ARM64 image locally so Docker doesn't reuse a cached :latest
+# (run `docker login ghcr.io` first if the package is private)
+docker pull --platform linux/arm64 ghcr.io/soundbendor/compostsense_firmware:latest
+
+# Create and push the release to your fleet (add `--draft` to canary on one device first)
+cd deploy
+balena deploy <fleet-name> --nocache
+```
+
+Record the previous release hash (`balena releases <fleet-name>`) beforehand for rollback. See the [deployment runbook](docs/runbooks/deployment.md) for preflight checks and production safeguards.
+
 ### Development
 
 #### Audio transcription on Raspberry Pi
