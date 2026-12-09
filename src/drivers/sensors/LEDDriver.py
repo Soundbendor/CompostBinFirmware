@@ -44,11 +44,13 @@ class LEDDriver(DriverBase):
         self.initialized = False
         self.events = {
             "CAMERA": Event(),
+            "CAMERA_READY": Event(),
             "PROCESSING": Event(),
             "DONE": Event(),
             "NONE": Event(),
             "ERROR": Event()
         }
+        self._camera_ack_pending = False
         self.currentLed = 0
         self.loopTime = 0.1
     
@@ -85,6 +87,9 @@ class LEDDriver(DriverBase):
             self.noneMode()
         
         self.pixels.show()
+        if self.mode == LEDMode.CAMERA and self._camera_ack_pending:
+            self.getEvent("CAMERA_READY").set()
+            self._camera_ack_pending = False
 
     """
     Handles mode switching depending on if an event was set or not
@@ -92,23 +97,32 @@ class LEDDriver(DriverBase):
     def handleEvents(self):
         if self.getEvent("CAMERA").is_set():
             self.mode = LEDMode.CAMERA
+            self._camera_ack_pending = True
             self.getEvent("CAMERA").clear()
         
         elif self.getEvent("PROCESSING").is_set():
             self.noneMode()
             self.mode = LEDMode.PROCESSING
+            self._camera_ack_pending = False
+            self.getEvent("CAMERA_READY").clear()
             self.getEvent("PROCESSING").clear()
 
         elif self.getEvent("DONE").is_set():
             self.mode = LEDMode.DONE
+            self._camera_ack_pending = False
+            self.getEvent("CAMERA_READY").clear()
             self.getEvent("DONE").clear()
 
         elif self.getEvent("ERROR").is_set():
             self.mode = LEDMode.ERROR
+            self._camera_ack_pending = False
+            self.getEvent("CAMERA_READY").clear()
             self.getEvent("ERROR").clear()
             
         elif self.getEvent("NONE").is_set():
             self.mode = LEDMode.NONE
+            self._camera_ack_pending = False
+            self.getEvent("CAMERA_READY").clear()
             self.getEvent("NONE").clear()
         
     

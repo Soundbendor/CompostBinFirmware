@@ -11,6 +11,9 @@ RUN rm -rf /firmware/src /firmware/media
 COPY media /firmware/media
 COPY src /firmware/src
 
-ENTRYPOINT []
+COPY entrypoint.sh /firmware/entrypoint.sh
+RUN chmod +x /firmware/entrypoint.sh
+
+ENTRYPOINT ["/firmware/entrypoint.sh"]
 WORKDIR /firmware/src
 CMD ["/firmware/.venv/bin/python", "-u", "main.py"]

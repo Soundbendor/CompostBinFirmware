@@ -23,11 +23,14 @@ def build_driver(pixel_count=PIXEL_COUNT, is_boot_from_update=True):
     fake_pixels = FakePixels(pixel_count)
 
     # Patch fake SPI/LED into real drivers
-    with patch("drivers.sensors.LEDDriver.board.SPI", return_value=object()), patch("drivers.sensors.LEDDriver.neopixel.NeoPixel_SPI", return_value=fake_pixels):
+    with patch("drivers.sensors.LEDDriver.board.SPI", return_value=object(), create=True), patch(
+        "drivers.sensors.LEDDriver.neopixel.NeoPixel_SPI", return_value=fake_pixels
+    ):
         driver = LEDDriver(is_boot_from_update, pixel_count=pixel_count)
         # testing=True makes DriverBase.getEvent() read raw events instead of [event, callback]
         driver.testing = True
         driver.data = driver.createDataDict()
+        driver.initialize()
 
     return driver, fake_pixels
 
@@ -132,4 +135,36 @@ def test_kill_turns_leds_off_and_calls_show():
 
     assert pixels.buffer == [(0, 0, 0, 0)] * PIXEL_COUNT
     assert pixels.show_calls == 1
+
+
+def test_camera_ready_set_only_after_measure_renders_white():
+    driver, pixels = build_driver()
+
+    driver.events["CAMERA"].set()
+    driver.handleEvents()
+
+    assert driver.mode == LEDMode.CAMERA
+    assert not driver.events["CAMERA"].is_set()
+    assert not driver.events["CAMERA_READY"].is_set()
+
+    driver.measure()
+
+    assert pixels.buffer == [(0, 0, 0, 255)] * PIXEL_COUNT
+    assert pixels.show_calls == 1
+    assert driver.events["CAMERA_READY"].is_set()
+
+    driver.events["PROCESSING"].set()
+    driver.handleEvents()
+
+    assert driver.mode == LEDMode.PROCESSING
+    assert not driver.events["CAMERA_READY"].is_set()
+
+    driver.events["CAMERA"].set()
+    driver.measure()
+    assert driver.events["CAMERA_READY"].is_set()
+
+    driver.events["NONE"].set()
+    driver.handleEvents()
+    assert driver.mode == LEDMode.NONE
+    assert not driver.events["CAMERA_READY"].is_set()
 

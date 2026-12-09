@@ -29,6 +29,9 @@ from drivers.sensors.SoundController import SoundController
 from helpers import CalibrationLoader, Logging, read_cpu_serial
 
 _PLACEHOLDER_SERIALS = frozenset({"", "0000000000000000", "ERROR000000000"})
+CAMERA_LED_READY_TIMEOUT_SECONDS = 1.0
+CAMERA_LED_READY_POLL_SECONDS = 0.02
+REQUIRED_REALSENSE_KEYS = frozenset({"topologyMap", "depthImage", "colorImage"})
 
 
 def _is_valid_serial(serial: str | None) -> bool:
@@ -239,6 +242,33 @@ class MainController:
             self.isMuted = False
             self.updateConfig()
 
+    def _waitForCameraLeds(self, timeout_s: float | None = None) -> bool:
+        if timeout_s is None:
+            timeout_s = CAMERA_LED_READY_TIMEOUT_SECONDS
+        self.manager.clearEvent("LEDDriver.CAMERA_READY")
+        self.manager.setEvent("LEDDriver.CAMERA")
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while not self.manager.getEvent("LEDDriver.CAMERA_READY"):
+            if time.monotonic() >= deadline:
+                logging.warning(
+                    "Timed out waiting for LEDDriver.CAMERA_READY; proceeding with capture"
+                )
+                return False
+            time.sleep(CAMERA_LED_READY_POLL_SECONDS)
+        return True
+
+    def _cleanupPartialCaptureFiles(self, *result_dicts) -> None:
+        for result in result_dicts:
+            if not isinstance(result, dict):
+                continue
+            for key, path in result.items():
+                if key == "error" or not isinstance(path, str) or not path:
+                    continue
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
     """
     Collect a sample from all of the sensors on the device
 
@@ -255,10 +285,9 @@ class MainController:
         # Start recording the user annotation
         self.manager.setEvent("SoundController.RECORD")
 
-        # We want to tell the "cameras" we would like to capture the latest frames
-        # Delay the camera capture for a moment.
-        self.manager.setEvent("LEDDriver.CAMERA")
-        time.sleep(0.4)
+        # Turn on white camera LEDs and wait for explicit LEDDriver acknowledgement
+        # before triggering capture.
+        self._waitForCameraLeds()
         self.manager.setEvent("Realsense.CAPTURE")
         self.manager.setEvent("MLX90640.CAPTURE")
 
@@ -271,9 +300,33 @@ class MainController:
             time.sleep(0.2)
 
         # Grab dictionaries of the file paths generated from the Realsense module and the MLX90640 module and microphone
-        fileNames.update(self.soundControllerConnection.recv())
-        fileNames.update(self.realsenseControllerConenction.recv())
-        fileNames.update(self.mlxControllerConenction.recv())
+        sound_files = self.soundControllerConnection.recv()
+        realsense_files = self.realsenseControllerConenction.recv()
+        mlx_files = self.mlxControllerConenction.recv()
+
+        if (
+            not isinstance(realsense_files, dict)
+            or "error" in realsense_files
+            or not REQUIRED_REALSENSE_KEYS.issubset(realsense_files)
+        ):
+            err = (
+                realsense_files.get("error")
+                if isinstance(realsense_files, dict)
+                else realsense_files
+            )
+            logging.error(
+                "Aborting scan upload because RealSense capture failed: %s", err
+            )
+            self.manager.setEvent("SoundController.STOP_RECORDING")
+            self._cleanupPartialCaptureFiles(sound_files, realsense_files, mlx_files)
+            self.manager.setEvent("LEDDriver.ERROR")
+            time.sleep(2)
+            self.manager.setEvent("LEDDriver.NONE")
+            return False
+
+        fileNames.update(sound_files)
+        fileNames.update(realsense_files)
+        fileNames.update(mlx_files)
 
         # Set the light to yellow before recording the
         self.manager.setEvent("LEDDriver.PROCESSING")
@@ -290,6 +343,7 @@ class MainController:
         )
         uid = str(uuid.uuid4())
         self.publisherQueue.put((uid, fileNames, self.manager.getJSON(), False))
+        return True
 
     def _createSerialReporter(self) -> BalenaTagReporter | None:
         return BalenaTagReporter.from_environment(

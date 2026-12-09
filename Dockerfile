@@ -166,7 +166,10 @@ ctypes.CDLL('liblgpio.so.1'); \
 from drivers.sensors.AudioTranscriber import AudioTranscriber; \
 AudioTranscriber('/firmware/models/faster-whisper-small.en')"
 
-ENTRYPOINT []
+COPY entrypoint.sh /firmware/entrypoint.sh
+RUN chmod +x /firmware/entrypoint.sh
+
+ENTRYPOINT ["/firmware/entrypoint.sh"]
 
 ENV PATH="/firmware/.venv/bin:$PATH"
 

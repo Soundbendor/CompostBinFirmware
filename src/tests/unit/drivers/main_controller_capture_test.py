@@ -1,0 +1,187 @@
+"""Unit tests for MainController.collectData() LED handshake and RealSense failure handling."""
+
+import importlib
+from multiprocessing import Pipe, Queue, Value
+import sys
+from types import ModuleType
+from unittest.mock import patch
+
+
+def _load_main_controller_module():
+    stubs = {
+        "bme68x": ModuleType("bme68x"),
+        "bme68xConstants": ModuleType("bme68xConstants"),
+        "bsecConstants": ModuleType("bsecConstants"),
+        "pyrealsense2": ModuleType("pyrealsense2"),
+        "PyNAU7802": ModuleType("PyNAU7802"),
+    }
+    stubs["bme68x"].BME68X = object
+    stubs["bme68xConstants"].BME68X_ENABLE = 1
+    stubs["bme68xConstants"].BME68X_PARALLEL_MODE = 2
+    stubs["bsecConstants"].BSEC_SAMPLE_RATE_LP = 0.33333
+
+    previous = {name: sys.modules.get(name) for name in stubs}
+    for name, mod in stubs.items():
+        sys.modules[name] = mod
+    try:
+        sys.modules.pop("drivers.MainController", None)
+        return importlib.import_module("drivers.MainController")
+    finally:
+        for name, prev in previous.items():
+            if prev is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = prev
+
+
+class FakeManager:
+    def __init__(self, *, auto_ack_camera_ready: bool = True):
+        self.auto_ack_camera_ready = auto_ack_camera_ready
+        self.events_set: list[str] = []
+        self.events_cleared: list[str] = []
+        self._active_events: set[str] = set()
+        self._data = {
+            "DriverManager": {"data": {"userTrigger": False}},
+            "NAU7802": {
+                "data": {
+                    "weight": Value("d", 125.0),
+                    "weight_delta": Value("d", 0.0),
+                }
+            },
+        }
+
+    def getData(self):
+        return self._data
+
+    def getJSON(self):
+        return {
+            "DriverManager": {"data": {"userTrigger": self._data["DriverManager"]["data"]["userTrigger"]}},
+            "NAU7802": {
+                "data": {
+                    "weight": self._data["NAU7802"]["data"]["weight"].value,
+                    "weight_delta": self._data["NAU7802"]["data"]["weight_delta"].value,
+                }
+            },
+        }
+
+    def setEvent(self, name: str):
+        self.events_set.append(name)
+        self._active_events.add(name)
+        if name == "LEDDriver.CAMERA" and self.auto_ack_camera_ready:
+            self._active_events.add("LEDDriver.CAMERA_READY")
+        if name in ("Realsense.CAPTURE", "MLX90640.CAPTURE", "SoundController.RECORD"):
+            # Simulate immediate completion so collectData() proceeds to Pipe.recv().
+            self._active_events.discard(name)
+
+    def clearEvent(self, name: str):
+        self.events_cleared.append(name)
+        self._active_events.discard(name)
+
+    def getEvent(self, name: str) -> bool:
+        return name in self._active_events
+
+
+def _build_controller(module, *, auto_ack_camera_ready: bool = True):
+    controller = module.MainController.__new__(module.MainController)
+    controller.manager = FakeManager(auto_ack_camera_ready=auto_ack_camera_ready)
+    controller.startingWeight = 100.0
+    controller.publisherQueue = Queue()
+
+    controller.soundControllerConnection, sound_child = Pipe()
+    controller.realsenseControllerConenction, realsense_child = Pipe()
+    controller.mlxControllerConenction, mlx_child = Pipe()
+    return controller, sound_child, realsense_child, mlx_child
+
+
+def test_collect_data_waits_for_camera_ready_and_enqueues_on_success():
+    module = _load_main_controller_module()
+    controller, sound_child, realsense_child, mlx_child = _build_controller(
+        module, auto_ack_camera_ready=True
+    )
+
+    sound_child.send({"voiceRecording": "../data/voice.wav"})
+    realsense_child.send(
+        {
+            "topologyMap": "../data/depth.ply",
+            "depthImage": "../data/depth.jpg",
+            "colorImage": "../data/color.jpg",
+        }
+    )
+    mlx_child.send({"heatmapImage": "../data/heat.jpg"})
+
+    with patch.object(module.time, "sleep"):
+        ok = controller.collectData(triggeredByLid=True)
+
+    assert ok is True
+    assert "LEDDriver.CAMERA_READY" in controller.manager.events_cleared
+    assert controller.manager.events_set.index(
+        "LEDDriver.CAMERA"
+    ) < controller.manager.events_set.index("Realsense.CAPTURE")
+
+    uid, file_names, payload_json, failed_once = controller.publisherQueue.get(timeout=1.0)
+    assert uid
+    assert failed_once is False
+    assert set(file_names) == {
+        "voiceRecording",
+        "topologyMap",
+        "depthImage",
+        "colorImage",
+        "heatmapImage",
+    }
+    assert payload_json["NAU7802"]["data"]["weight_delta"] == 25.0
+
+
+def test_collect_data_proceeds_after_camera_ready_timeout():
+    module = _load_main_controller_module()
+    controller, sound_child, realsense_child, mlx_child = _build_controller(
+        module, auto_ack_camera_ready=False
+    )
+
+    sound_child.send({"voiceRecording": "../data/voice.wav"})
+    realsense_child.send(
+        {
+            "topologyMap": "../data/depth.ply",
+            "depthImage": "../data/depth.jpg",
+            "colorImage": "../data/color.jpg",
+        }
+    )
+    mlx_child.send({"heatmapImage": "../data/heat.jpg"})
+
+    with patch.object(module, "CAMERA_LED_READY_TIMEOUT_SECONDS", 0.0), patch.object(
+        module.time, "sleep"
+    ):
+        ok = controller.collectData(triggeredByLid=False)
+
+    assert ok is True
+    assert "Realsense.CAPTURE" in controller.manager.events_set
+    uid, file_names, _, _ = controller.publisherQueue.get(timeout=1.0)
+    assert uid
+    assert "colorImage" in file_names
+
+
+def test_collect_data_aborts_cleanly_and_cleans_partial_files_on_realsense_error(tmp_path):
+    module = _load_main_controller_module()
+    controller, sound_child, realsense_child, mlx_child = _build_controller(
+        module, auto_ack_camera_ready=True
+    )
+
+    voice_file = tmp_path / "voice.wav"
+    heat_file = tmp_path / "heat.jpg"
+    voice_file.write_bytes(b"wav")
+    heat_file.write_bytes(b"jpg")
+
+    sound_child.send({"voiceRecording": str(voice_file)})
+    realsense_child.send({"error": "D401 wedged"})
+    mlx_child.send({"heatmapImage": str(heat_file)})
+
+    with patch.object(module.time, "sleep"):
+        ok = controller.collectData(triggeredByLid=True)
+
+    assert ok is False
+    assert not voice_file.exists()
+    assert not heat_file.exists()
+    assert not controller.soundControllerConnection.poll()
+    assert not controller.mlxControllerConenction.poll()
+    assert "LEDDriver.ERROR" in controller.manager.events_set
+    assert "LEDDriver.NONE" in controller.manager.events_set
+    assert controller.publisherQueue.empty()
