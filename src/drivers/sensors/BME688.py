@@ -3,9 +3,10 @@ Abstraction layer for the BME688 gas sensor
 """
 
 import logging
+import math
 import os
 import threading
-from time import time
+from time import monotonic, time
 from pathlib import Path
 
 from bme68x import BME68X
@@ -34,6 +35,15 @@ BSEC_STATE_BLOB_LENGTH = 238
 # Consecutive get_bsec_data() exceptions allowed before aborting 24h calibration.
 MAX_CALIBRATION_READ_FAILURES = 5
 CALIBRATION_RETRY_DELAY_SECONDS = 1.0
+# BSEC 2.x LP mode allows +/-6.25% (~187.5 ms) jitter around its 3.0 s next_call.
+POLL_INTERVAL_SECONDS = 0.1
+# Additional enclosure self-heating offset (degC) passed via BSEC_INPUT_HEATSOURCE.
+TEMP_OFFSET_ENV_VAR = "BME688_TEMP_OFFSET"
+DEFAULT_TEMP_OFFSET_C = 0.0
+# Periodic state persistence for calibrated sensors (retains 4-day BSEC adaptation).
+STATE_CHECKPOINT_INTERVAL_SECONDS = 6 * 3600
+STATE_CHECKPOINT_RETRY_SECONDS = 300.0
+MIN_CHECKPOINT_ACCURACY = 2
 
 
 class BME688(DriverBase):
@@ -57,6 +67,7 @@ class BME688(DriverBase):
         self.bsec_config = BSEC_CONFIG_33V_3S_4D
         self.calibration_file = "bme688_state.txt"
         self.debug_mode = self._readDebugMode()
+        self.temp_offset = self._readTempOffset()
         self.events = {"CALIBRATE": Event(), "STOP_CALIBRATION": Event()}
 
         # Threading and calibration state.
@@ -73,14 +84,16 @@ class BME688(DriverBase):
         # Calibration truth, kept out of the shared sensor dictionary so scan
         # payloads are unchanged.
         self.has_valid_calibration = False
+        self._last_state_save_time: float | None = None
+        self._last_checkpoint_attempt_time: float | None = None
 
         # Created during initialize(), inside the driver process, because they
         # own worker threads and SDK clients.
         self.tag_reporter = None
         self.accuracy_reporter = None
 
-        # Set this process to loop once a second
-        self.setLoopTime(1)
+        # Poll within BSEC LP's +/-187.5 ms window around its 3.0 s next_call.
+        self.setLoopTime(POLL_INTERVAL_SECONDS)
 
         self.startTime = time()
 
@@ -93,6 +106,38 @@ class BME688(DriverBase):
         return 1 if os.environ.get("BME688_DEBUG_MODE") == "1" else 0
 
     """
+    Read the enclosure temperature self-heating offset (degC) from the
+    environment. Defaults to 0.0 degC when unset or invalid.
+    """
+
+    def _readTempOffset(self) -> float:
+        raw = os.environ.get(TEMP_OFFSET_ENV_VAR)
+        if raw is None or not raw.strip():
+            return DEFAULT_TEMP_OFFSET_C
+
+        try:
+            value = float(raw)
+        except ValueError:
+            logging.warning(
+                "Invalid %s=%r; defaulting to %.1f C",
+                TEMP_OFFSET_ENV_VAR,
+                raw,
+                DEFAULT_TEMP_OFFSET_C,
+            )
+            return DEFAULT_TEMP_OFFSET_C
+
+        if not math.isfinite(value):
+            logging.warning(
+                "Non-finite %s=%r; defaulting to %.1f C",
+                TEMP_OFFSET_ENV_VAR,
+                raw,
+                DEFAULT_TEMP_OFFSET_C,
+            )
+            return DEFAULT_TEMP_OFFSET_C
+
+        return value
+
+    """
     Initialize the BME688 to begin taking sensor readings, then publish the
     resulting calibration tag.
     """
@@ -101,15 +146,17 @@ class BME688(DriverBase):
         self.tag_reporter = self._createReporter()
         self.accuracy_reporter = self._createAccuracyReporter()
         self.has_valid_calibration = False
+        self._last_state_save_time = None
+        self._last_checkpoint_attempt_time = None
 
         try:
             self.sensor_lock = threading.Lock()
             self.calibration_lock = threading.Lock()
             self.calibration_wakeup = threading.Event()
             self.sensor = BME68X(self.i2c_address, self.debug_mode)
-            # self.sensor.set_heatr_conf(
-            #     self.heater_status, self.temp_prof, self.dur_prof, self.parallel_mode
-            # )
+
+            if not self._configureTempOffset():
+                raise RuntimeError("BSEC rejected the configured temperature offset")
 
             if not self._configureBsec():
                 raise RuntimeError("BSEC rejected the sensor configuration")
@@ -117,6 +164,8 @@ class BME688(DriverBase):
             # read config file
             state_int = self._readState(self.calibration_file)
             self.data["calibrated"].value = 1 if self._applyState(state_int) else 0
+            if self.has_valid_calibration:
+                self._last_state_save_time = monotonic()
 
             if not self._configureSampleRate():
                 raise RuntimeError("BSEC rejected the configured sample rate")
@@ -132,6 +181,7 @@ class BME688(DriverBase):
                 self._reportAccuracy(0)
         except Exception as e:
             logging.error(f"An error occured intializing BME688: {e}")
+            self._closeSensor()
             self.failedToInit = True
             self.initialized = False
             self.has_valid_calibration = False
@@ -189,6 +239,7 @@ class BME688(DriverBase):
                 return
 
             self._applyReading(bsec_data)
+            self._maybeCheckpointState(bsec_data.get("iaq_accuracy", 0))
 
         except Exception as e:
             logging.error(
@@ -375,6 +426,27 @@ class BME688(DriverBase):
         return True
 
     """
+    Configure the enclosure temperature offset on the native extension,
+    returning False when the extension rejects it.
+    """
+
+    def _configureTempOffset(self) -> bool:
+        try:
+            result = self.sensor.set_temp_offset(self.temp_offset)
+        except Exception as e:
+            logging.error(f"BME688 temperature offset configuration failed: {e}")
+            return False
+
+        if result != BSEC_OK:
+            logging.error(
+                "BME688 temperature offset configuration failed: native status %s",
+                result,
+            )
+            return False
+
+        return True
+
+    """
     Configure the BSEC algorithm with the matching 3.3V LP configuration blob,
     returning False when the native extension rejects it.
     """
@@ -458,7 +530,7 @@ class BME688(DriverBase):
 
                     if not state:
                         # allow the thread to sleep, release the lock on bme688
-                        self.calibration_wakeup.wait(1)
+                        self.calibration_wakeup.wait(POLL_INTERVAL_SECONDS)
 
                 if not state:
                     break
@@ -483,7 +555,7 @@ class BME688(DriverBase):
                     )
                     last_log = time()
 
-                self.calibration_wakeup.wait(1)
+                self.calibration_wakeup.wait(POLL_INTERVAL_SECONDS)
 
             if not self.is_calibrating:
                 logging.info("Calibration interrupted by user.")
@@ -501,6 +573,7 @@ class BME688(DriverBase):
             saved = self._saveState(state_int)
             if saved:
                 self.data["calibrated"].value = 1
+                self._last_state_save_time = monotonic()
             self._reportCalibrationOutcome(generation, saved=saved)
 
         except Exception as e:
@@ -513,15 +586,103 @@ class BME688(DriverBase):
                     self.calibration_thread = None
 
     """
+    Periodically persist the adapted BSEC state for already-calibrated sensors
+    once IAQ accuracy reaches MIN_CHECKPOINT_ACCURACY, so ongoing 4-day
+    background adaptation survives reboots.
+    """
+
+    def _maybeCheckpointState(self, accuracy: int) -> bool:
+        if (
+            not self.has_valid_calibration
+            or self.is_calibrating
+            or self.sensor is None
+        ):
+            return False
+
+        if int(accuracy) < MIN_CHECKPOINT_ACCURACY:
+            return False
+
+        now = monotonic()
+        if (
+            self._last_state_save_time is not None
+            and (now - self._last_state_save_time) < STATE_CHECKPOINT_INTERVAL_SECONDS
+        ):
+            return False
+
+        if (
+            self._last_checkpoint_attempt_time is not None
+            and (now - self._last_checkpoint_attempt_time)
+            < STATE_CHECKPOINT_RETRY_SECONDS
+        ):
+            return False
+
+        self._last_checkpoint_attempt_time = now
+        return self._checkpointStateNow(now=now, reason="periodic")
+
+    def _checkpointStateNow(
+        self, *, now: float | None = None, reason: str
+    ) -> bool:
+        sensor = self.sensor
+        if sensor is None:
+            return False
+
+        try:
+            if self.sensor_lock is not None:
+                with self.sensor_lock:
+                    state_int = sensor.get_bsec_state()
+            else:
+                state_int = sensor.get_bsec_state()
+        except Exception as e:
+            logging.warning(
+                "Failed to read BSEC state during %s checkpoint: %s", reason, e
+            )
+            return False
+
+        saved = self._saveState(state_int)
+        if saved:
+            self._last_state_save_time = monotonic() if now is None else now
+        return saved
+
+    def _closeSensor(self) -> None:
+        sensor = self.sensor
+        self.sensor = None
+        if sensor is None:
+            return
+        close_i2c = getattr(sensor, "close_i2c", None)
+        if callable(close_i2c):
+            try:
+                close_i2c()
+            except Exception as e:
+                logging.warning(f"Failed to close BME688 I2C handle: {e}")
+
+    """
     Shutdown the process
     """
 
     def kill(self):
+        if self.is_calibrating:
+            self.is_calibrating = False
+            if self.calibration_wakeup is not None:
+                self.calibration_wakeup.set()
+
+        worker = self.calibration_thread
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=1.0)
+
+        if (
+            self.sensor is not None
+            and self.initialized
+            and self.has_valid_calibration
+            and not self._calibrationWorkerActive()
+            and self.data["iaq_accuracy"].value >= MIN_CHECKPOINT_ACCURACY
+        ):
+            self._checkpointStateNow(reason="shutdown")
+
         reporter = self.tag_reporter
         accuracy_reporter = self.accuracy_reporter
         self.tag_reporter = None
         self.accuracy_reporter = None
-        self.sensor = None
+        self._closeSensor()
 
         if reporter is not None:
             try:
@@ -562,8 +723,20 @@ class BME688(DriverBase):
             logging.error(f"BME688 calibration curve is unreadable: {e}")
             return None
 
+    def _fsyncDirectory(self, directory: Path) -> None:
+        try:
+            dir_fd = os.open(str(directory), os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(dir_fd)
+
     """
-    Persist a completed calibration curve through a temporary file and an
+    Persist a completed calibration curve through a temporary file, fsync, and
     atomic replace, keeping the previous valid curve when the write fails.
     """
 
@@ -583,7 +756,10 @@ class BME688(DriverBase):
             state_path.parent.mkdir(parents=True, exist_ok=True)
             with open(temp_path, "w") as state_file:
                 state_file.write(str(list(state_int)))
+                state_file.flush()
+                os.fsync(state_file.fileno())
             os.replace(temp_path, state_path)
+            self._fsyncDirectory(state_path.parent)
         except Exception as e:
             logging.error(f"Failed to save the BME688 calibration curve: {e}")
             try:

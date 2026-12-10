@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from drivers.DeviceKeyManager import (
+    BME688_STATE_FILENAME,
     CREDENTIALS_FILENAME,
     PROTECTED_DATA_FILES,
     DeviceKeyManager,
@@ -290,6 +291,8 @@ def test_debug_clear_cache_preserves_enrolled_credentials(tmp_path, monkeypatch)
 
     creds = data_dir / CREDENTIALS_FILENAME
     creds.write_text('{"apiKey": "fixture-keep-me"}', encoding="utf-8")
+    bme_state = data_dir / BME688_STATE_FILENAME
+    bme_state.write_text("[0, 1, 2]", encoding="utf-8")
     stale_scan = data_dir / "colorImage_2026-01-01--00-00-00.jpg"
     stale_scan.write_bytes(b"fake-image")
 
@@ -298,5 +301,7 @@ def test_debug_clear_cache_preserves_enrolled_credentials(tmp_path, monkeypatch)
     assert debug_service._clearCache() is True
 
     assert creds.is_file()
+    assert bme_state.is_file()
     assert not stale_scan.exists()
     assert CREDENTIALS_FILENAME in PROTECTED_DATA_FILES
+    assert BME688_STATE_FILENAME in PROTECTED_DATA_FILES

@@ -50,11 +50,15 @@ class FakeBME68X:
         self.i2c_address = i2c_address
         self.debug_mode = debug_mode
         self.call_order = []
+        self.set_temp_offset_calls = []
         self.set_bsec_conf_calls = []
         self.set_bsec_state_calls = []
         self.set_sample_rate_calls = []
         self.get_bsec_state_calls = 0
+        self.close_i2c_calls = 0
         # Overridable behaviour for failure-path tests.
+        self.set_temp_offset_result = BSEC_OK
+        self.set_temp_offset_error = None
         self.set_bsec_conf_result = BSEC_OK
         self.set_bsec_conf_error = None
         self.set_bsec_state_result = BSEC_OK
@@ -63,6 +67,17 @@ class FakeBME68X:
         self._configured_lp = False
         self.bsec_data = dict(SYNTHETIC_READING)
         FakeBME68X.instances.append(self)
+
+    def set_temp_offset(self, offset):
+        self.call_order.append("set_temp_offset")
+        self.set_temp_offset_calls.append(offset)
+        if self.set_temp_offset_error is not None:
+            raise self.set_temp_offset_error
+        return self.set_temp_offset_result
+
+    def close_i2c(self):
+        self.close_i2c_calls += 1
+        return 0
 
     def set_bsec_conf(self, conf):
         self.call_order.append("set_bsec_conf")
@@ -127,7 +142,12 @@ patcher = install_native_stubs()
 from drivers.sensors.BME688 import (  # noqa: E402
     BSEC_OK,
     BSEC_STATE_BLOB_LENGTH,
+    DEFAULT_TEMP_OFFSET_C,
     MAX_CALIBRATION_READ_FAILURES,
+    MIN_CHECKPOINT_ACCURACY,
+    POLL_INTERVAL_SECONDS,
+    STATE_CHECKPOINT_INTERVAL_SECONDS,
+    STATE_CHECKPOINT_RETRY_SECONDS,
     BME688,
 )
 
@@ -510,8 +530,10 @@ def test_bsec_config_is_applied_before_state_and_sample_rate(reporter, data_dir)
 
     driver.initialize()
 
+    assert driver.sensor.set_temp_offset_calls == [DEFAULT_TEMP_OFFSET_C]
     assert driver.sensor.set_bsec_conf_calls == [list(BSEC_CONFIG_33V_3S_4D)]
     assert driver.sensor.call_order == [
+        "set_temp_offset",
         "set_bsec_conf",
         "set_bsec_state",
         "set_sample_rate",
@@ -1025,6 +1047,190 @@ def test_interrupted_recalibration_with_prior_valid_curve_removes_accuracy_tag(
     assert save_state.call_count == 0
     assert reporter.instances[0].states == [STATE_CALIBRATED, STATE_CALIBRATED]
     assert accuracy_reporter.instances[0].clear_calls == [True, True]
+
+
+def test_temp_offset_defaults_to_zero_and_reads_environment(reporter, data_dir):
+    default_driver = build_driver()
+    assert default_driver.temp_offset == 0.0
+    default_driver.initialize()
+    assert default_driver.sensor.set_temp_offset_calls == [0.0]
+
+    configured_driver = build_driver({"BME688_TEMP_OFFSET": "2.25"})
+    assert configured_driver.temp_offset == pytest.approx(2.25)
+    configured_driver.initialize()
+    assert configured_driver.sensor.set_temp_offset_calls == [pytest.approx(2.25)]
+
+
+@pytest.mark.parametrize("raw_value", ["not-a-number", "nan", "inf", "-inf"])
+def test_invalid_temp_offset_env_falls_back_to_zero(raw_value, caplog):
+    with caplog.at_level("WARNING"):
+        driver = build_driver({"BME688_TEMP_OFFSET": raw_value})
+
+    assert driver.temp_offset == DEFAULT_TEMP_OFFSET_C
+    assert any("BME688_TEMP_OFFSET" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "patch_kwargs",
+    [
+        {"return_value": -1},
+        {"side_effect": RuntimeError("invalid offset")},
+    ],
+)
+def test_temp_offset_failure_prevents_init_and_closes_i2c(
+    reporter, data_dir, patch_kwargs
+):
+    driver = build_driver()
+
+    with patch.object(FakeBME68X, "set_temp_offset", **patch_kwargs):
+        driver.initialize()
+
+    assert driver.failedToInit is True
+    assert driver.data["initialized"].value == 0
+    assert driver.sensor is None
+    assert FakeBME68X.instances[-1].close_i2c_calls == 1
+    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+
+
+def test_polling_interval_fits_bsec_lp_jitter_window():
+    driver = build_driver()
+    # BSEC 2.x LP mode allows +/-6.25% (~187.5 ms) jitter around 3.0 s next_call.
+    assert driver.loopTime == POLL_INTERVAL_SECONDS
+    assert driver.loopTime <= 0.1875
+
+
+def test_save_state_fsyncs_temp_file_and_parent_dir(reporter, data_dir):
+    driver = build_driver()
+    driver.initialize()
+    fsync_fds = []
+
+    with patch("drivers.sensors.BME688.os.fsync", side_effect=fsync_fds.append):
+        assert driver._saveState(list(SYNTHETIC_STATE)) is True
+
+    # Once for the temp file before atomic replace, once for the parent directory.
+    assert len(fsync_fds) == 2
+    assert (data_dir / "bme688_state.txt").read_text() == str(SYNTHETIC_STATE)
+
+
+def test_periodic_checkpoint_saves_only_after_interval_and_min_accuracy(
+    reporter, data_dir
+):
+    write_state(data_dir, str(SYNTHETIC_STATE))
+    updated_state = [(index + 1) % 256 for index in range(BSEC_STATE_BLOB_LENGTH)]
+    now = [1000.0]
+
+    with patch("drivers.sensors.BME688.monotonic", side_effect=lambda: now[0]):
+        driver = build_driver()
+        driver.initialize()
+        driver.sensor.get_bsec_state = Mock(return_value=updated_state)
+
+        # Before interval elapses: no checkpoint.
+        now[0] += STATE_CHECKPOINT_INTERVAL_SECONDS - 10
+        driver.sensor.bsec_data = {**SYNTHETIC_READING, "iaq_accuracy": 3}
+        driver.measure()
+        assert driver.sensor.get_bsec_state.call_count == 0
+
+        # Interval elapsed, but accuracy below threshold: still no checkpoint.
+        now[0] += 20
+        driver.sensor.bsec_data = {
+            **SYNTHETIC_READING,
+            "iaq_accuracy": MIN_CHECKPOINT_ACCURACY - 1,
+        }
+        driver.measure()
+        assert driver.sensor.get_bsec_state.call_count == 0
+
+        # Interval elapsed and accuracy >= 2: checkpoint runs and persists state.
+        driver.sensor.bsec_data = {
+            **SYNTHETIC_READING,
+            "iaq_accuracy": MIN_CHECKPOINT_ACCURACY,
+        }
+        driver.measure()
+        assert driver.sensor.get_bsec_state.call_count == 1
+        assert (data_dir / "bme688_state.txt").read_text() == str(updated_state)
+
+        # Immediate next measurement does not save again until next interval.
+        now[0] += 3.0
+        driver.measure()
+        assert driver.sensor.get_bsec_state.call_count == 1
+
+
+def test_periodic_checkpoint_never_runs_for_uncalibrated_sensor(reporter, data_dir):
+    now = [1000.0]
+    with patch("drivers.sensors.BME688.monotonic", side_effect=lambda: now[0]):
+        driver = build_driver()
+        driver.initialize()
+        driver.sensor.get_bsec_state = Mock(return_value=list(SYNTHETIC_STATE))
+
+        now[0] += STATE_CHECKPOINT_INTERVAL_SECONDS * 2
+        driver.sensor.bsec_data = {**SYNTHETIC_READING, "iaq_accuracy": 3}
+        driver.measure()
+
+        assert driver.sensor.get_bsec_state.call_count == 0
+        assert not (data_dir / "bme688_state.txt").exists()
+
+
+def test_periodic_checkpoint_backs_off_after_transient_failure(reporter, data_dir):
+    write_state(data_dir, str(SYNTHETIC_STATE))
+    now = [1000.0]
+
+    with patch("drivers.sensors.BME688.monotonic", side_effect=lambda: now[0]):
+        driver = build_driver()
+        driver.initialize()
+        driver.sensor.get_bsec_state = Mock(
+            side_effect=[OSError("i2c busy"), list(SYNTHETIC_STATE)]
+        )
+
+        now[0] += STATE_CHECKPOINT_INTERVAL_SECONDS + 1
+        driver.measure()
+        assert driver.sensor.get_bsec_state.call_count == 1
+        # Measurement itself still succeeded despite checkpoint failure.
+        assert driver.data["temperature(c)"].value == 19.61
+
+        # Within retry backoff window: no second attempt yet.
+        now[0] += STATE_CHECKPOINT_RETRY_SECONDS - 10
+        driver.measure()
+        assert driver.sensor.get_bsec_state.call_count == 1
+
+        # After backoff window: retry succeeds.
+        now[0] += 20
+        driver.measure()
+        assert driver.sensor.get_bsec_state.call_count == 2
+
+
+def test_kill_checkpoints_calibrated_state_and_closes_i2c(
+    reporter, accuracy_reporter, data_dir
+):
+    write_state(data_dir, str(SYNTHETIC_STATE))
+    shutdown_state = [(index + 7) % 256 for index in range(BSEC_STATE_BLOB_LENGTH)]
+    driver = build_driver()
+    driver.initialize()
+    sensor = driver.sensor
+    sensor.get_bsec_state = Mock(return_value=shutdown_state)
+    driver.measure()
+
+    driver.kill()
+
+    assert sensor.get_bsec_state.call_count == 1
+    assert (data_dir / "bme688_state.txt").read_text() == str(shutdown_state)
+    assert sensor.close_i2c_calls == 1
+    assert driver.sensor is None
+
+
+def test_kill_skips_checkpoint_when_uncalibrated_and_closes_i2c(
+    reporter, accuracy_reporter, data_dir
+):
+    driver = build_driver()
+    driver.initialize()
+    sensor = driver.sensor
+    sensor.get_bsec_state = Mock(return_value=list(SYNTHETIC_STATE))
+    driver.measure()
+
+    driver.kill()
+
+    assert sensor.get_bsec_state.call_count == 0
+    assert not (data_dir / "bme688_state.txt").exists()
+    assert sensor.close_i2c_calls == 1
+    assert driver.sensor is None
 
 
 if __name__ == "__main__":

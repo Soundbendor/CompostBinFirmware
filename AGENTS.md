@@ -26,7 +26,8 @@ Do not run hardware scripts, publish an image, mutate Balena, change production 
 
 ## Runtime environment variables
 
-- `BME688_DEBUG_MODE` — set to `1` only to reproduce BSEC library diagnostics. 
+- `BME688_DEBUG_MODE` — set to `1` only to reproduce BSEC library diagnostics.
+- `BME688_TEMP_OFFSET` — optional float (°C) subtracted via `BSEC_INPUT_HEATSOURCE` to compensate for Pi 5 enclosure self-heating. Defaults to `0.0` when unset or invalid.
 - `WHISPER_MODEL_PATH` — packaged model snapshot; runtime transcription never downloads.
 - `WHISPER_CPU_THREADS` — see the development runbook before changing it.
 - `BALENA_API_URL`, `BALENA_API_KEY`, `BALENA_DEVICE_UUID` — fleet-injected configuration for the `BME688_CALIBRATED_STATE` and `BME688_IAQ_ACCURACY` device tags. `BALENA_API_KEY` is a secret. When any of the three is absent the firmware logs one warning and continues with reporting disabled.
