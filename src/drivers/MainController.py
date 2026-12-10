@@ -89,7 +89,6 @@ class MainController:
         )
 
         self.wifiManager = WiFiManager()
-        self.lastRecording = ""
 
         # Preform the device setup
         self.initialSetup()
@@ -195,7 +194,7 @@ class MainController:
         if self.manager.getEvent("LidSwitch.LID_CLOSED") and self.is_initialized:
             print("Lid closed event")
             time.sleep(0.25)
-            self.collectData(triggeredByLid=True)
+            self.collectData()
 
             # After the last sample is done being collected we want to get the current weight
             self.startingWeight = self.manager.getData()["NAU7802"]["data"][
@@ -271,16 +270,10 @@ class MainController:
 
     """
     Collect a sample from all of the sensors on the device
-
-    :param triggeredByLid: Whether the current sample was triggered by closing the lid
     """
 
-    def collectData(self, triggeredByLid=True) -> bool:
-
-        # When collect data is called we want to set the trigger type
-        data = self.manager.getData()
+    def collectData(self) -> bool:
         fileNames = {}
-        data["DriverManager"]["data"]["userTrigger"] = triggeredByLid
 
         # Start recording the user annotation
         self.manager.setEvent("SoundController.RECORD")

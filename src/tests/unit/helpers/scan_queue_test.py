@@ -54,7 +54,7 @@ class OfflineScanQueueTests(unittest.TestCase):
             files[key] = str(p)
         return files
 
-    def sample_nested_data(self, user_trigger=True, text="") -> dict:
+    def sample_nested_data(self, text="") -> dict:
         return {
             "NAU7802": {"data": {"weight": 100.5, "weight_delta": 12.25}},
             "BME688": {
@@ -67,14 +67,13 @@ class OfflineScanQueueTests(unittest.TestCase):
                     "bVOC-eq": 0.5,
                 }
             },
-            "DriverManager": {"data": {"userTrigger": user_trigger}},
             "SoundController": {"data": {"TranscribedText": text}},
             "LEDDriver": {"data": {"initialized": 1}, "events": {"CAMERA": [False, None]}},
         }
 
     def test_enqueue_preserves_incoming_data_and_injects_transcription(self):
         q = self.make_queue()
-        incoming = self.sample_nested_data(user_trigger=True, text="")
+        incoming = self.sample_nested_data(text="")
         incoming["BME688"]["data"]["iaq_accuracy"] = 3
         q.enqueue("scan-raw", self.sample_files("scan-raw"), incoming)
 
@@ -87,6 +86,43 @@ class OfflineScanQueueTests(unittest.TestCase):
         upload = rec.upload_data()
         self.assertEqual(upload["BME688"]["data"]["iaq_accuracy"], 3)
         self.assertEqual(upload["SoundController"]["data"]["TranscribedText"], "apple peel")
+
+    def test_enqueue_always_transcribes_when_empty_and_respects_existing_transcription(self):
+        q = self.make_queue()
+        q.enqueue("needs-whisper", self.sample_files("needs-whisper"), self.sample_nested_data(text=""))
+        q.enqueue("pre-transcribed", self.sample_files("pre-transcribed"), self.sample_nested_data(text="banana peel"))
+
+        rec_empty = q.get("needs-whisper")
+        self.assertIsNone(rec_empty.transcription)
+        self.assertTrue(rec_empty.needs_transcription)
+
+        rec_existing = q.get("pre-transcribed")
+        self.assertEqual(rec_existing.transcription, "banana peel")
+        self.assertFalse(rec_existing.needs_transcription)
+
+    def test_legacy_persisted_rows_with_user_trigger_still_load_cleanly(self):
+        q = self.make_queue()
+        legacy_payload = self.sample_nested_data(text="")
+        legacy_payload["DriverManager"] = {"data": {"userTrigger": False}}
+
+        # Simulate a pre-upgrade row where legacy enqueue stored transcription="" for non-user scans
+        # and another pending user scan with transcription=NULL.
+        import json
+
+        with q._conn:
+            q._conn.execute(
+                "INSERT INTO scans (uid, files_json, payload_json, transcription, dead_letter, created_at) "
+                "VALUES (?, ?, ?, ?, 0, ?)",
+                ("legacy-done", json.dumps(self.sample_files("legacy-done")), json.dumps(legacy_payload), "", 1.0),
+            )
+            q._conn.execute(
+                "INSERT INTO scans (uid, files_json, payload_json, transcription, dead_letter, created_at) "
+                "VALUES (?, ?, ?, ?, 0, ?)",
+                ("legacy-pending", json.dumps(self.sample_files("legacy-pending")), json.dumps(legacy_payload), None, 2.0),
+            )
+
+        self.assertFalse(q.get("legacy-done").needs_transcription)
+        self.assertTrue(q.get("legacy-pending").needs_transcription)
 
     def test_classify_upload_failure_buckets(self):
         for code in (401, 403):
@@ -106,7 +142,7 @@ class OfflineScanQueueTests(unittest.TestCase):
         self.assertEqual(mode.lower(), "wal")
 
         files = self.sample_files("scan-1")
-        q.enqueue("scan-1", files, self.sample_nested_data(user_trigger=True))
+        q.enqueue("scan-1", files, self.sample_nested_data())
         rec = q.next_due()
         self.assertIsNotNone(rec)
         self.assertTrue(rec.needs_transcription)
@@ -138,8 +174,8 @@ class OfflineScanQueueTests(unittest.TestCase):
             retry_max_seconds=20.0,
             jitter_fn=lambda _lo, _hi: 1.1,
         )
-        q.enqueue("a", self.sample_files("a"), self.sample_nested_data(user_trigger=False))
-        q.enqueue("b", self.sample_files("b"), self.sample_nested_data(user_trigger=False))
+        q.enqueue("a", self.sample_files("a"), self.sample_nested_data())
+        q.enqueue("b", self.sample_files("b"), self.sample_nested_data())
 
         # Failing item "a" pauses the queue globally and rotates "a" behind "b".
         self.assertAlmostEqual(q.schedule_retry("a"), 5.5)
@@ -164,7 +200,7 @@ class OfflineScanQueueTests(unittest.TestCase):
     def test_auth_blocked_wakes_on_new_key_including_from_none(self):
         clock = FakeClock()
         q = self.make_queue(clock=clock, auth_backoff_base_seconds=60.0)
-        q.enqueue("s1", self.sample_files("s1"), self.sample_nested_data(user_trigger=False))
+        q.enqueue("s1", self.sample_files("s1"), self.sample_nested_data())
         q.schedule_auth_retry("s1", failed_key=None)
         self.assertTrue(q.has_auth_blocked())
         self.assertIsNone(q.next_due())
@@ -179,7 +215,7 @@ class OfflineScanQueueTests(unittest.TestCase):
         self.db_path.write_bytes(b"not a valid sqlite database")
         q = self.make_queue()
         self.assertTrue(Path(f"{self.db_path}.corrupt").exists())
-        q.enqueue("fresh", self.sample_files("fresh"), self.sample_nested_data(user_trigger=False))
+        q.enqueue("fresh", self.sample_files("fresh"), self.sample_nested_data())
         self.assertEqual(q.pending_uids(), {"fresh"})
 
     def test_missing_media_files_detection(self):

@@ -36,7 +36,6 @@ The JSON object currently contains:
 | `co2_eq` | number | BSEC equivalent CO2 value |
 | `tvoc` | number | BSEC breath-VOC-equivalent value |
 | `transcription` | string | Local speech transcription |
-| `userTrigger` | boolean | Whether collection was lid/user triggered |
 | `deviceID` | string | Raspberry Pi serial number |
 | `commitID` | null/string | Currently always `null` in this branch |
 

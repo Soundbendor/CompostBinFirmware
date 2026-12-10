@@ -181,7 +181,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
         self.addCleanup(publisher.kill)
         return publisher
 
-    def enqueue(self, publisher, uid="synthetic-scan", user_trigger=True):
+    def enqueue(self, publisher, uid="synthetic-scan"):
         files = {}
         for field in [
             "voiceRecording",
@@ -194,7 +194,6 @@ class PublisherTranscriptionTests(unittest.TestCase):
             path.write_bytes(b"synthetic fixture")
             files[field] = str(path)
         data = {
-            "DriverManager": {"data": {"userTrigger": user_trigger}},
             "SoundController": {"data": {"TranscribedText": ""}},
         }
         publisher.dataQueue.put((uid, files, data, False))
@@ -445,19 +444,19 @@ class PublisherTranscriptionTests(unittest.TestCase):
         )
         self.assertTrue(all(not Path(path).exists() for path in files.values()))
 
-    def test_non_user_triggered_scan_does_not_leak_previous_transcription(self):
+    def test_subsequent_scan_does_not_leak_previous_transcription(self):
         clock = FakeClock()
         publisher = self.publisher(clock=clock, queue_poll_timeout=0.0)
         publisher.transcriber = Mock()
-        publisher.transcriber.transcribe.return_value = "banana peel"
+        publisher.transcriber.transcribe.side_effect = ["banana peel", ""]
         self.requests.responses = [(True, 200, "ok"), (True, 200, "ok")]
 
-        self.enqueue(publisher, "scan-user", user_trigger=True)
+        self.enqueue(publisher, "scan-first")
         publisher.measure()
-        self.enqueue(publisher, "scan-auto", user_trigger=False)
+        self.enqueue(publisher, "scan-silent")
         publisher.measure()
 
-        self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
+        self.assertEqual(publisher.transcriber.transcribe.call_count, 2)
         self.assertEqual(
             self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
             "banana peel",
@@ -656,7 +655,6 @@ class RequestHandlerStatusCodeAndPayloadTests(unittest.TestCase):
                     }
                 },
                 "SoundController": {"data": {"TranscribedText": "apple peel"}},
-                "DriverManager": {"data": {"userTrigger": True}},
             }
             env = {
                 "ENDPOINT": "api.example.invalid",
@@ -677,6 +675,7 @@ class RequestHandlerStatusCodeAndPayloadTests(unittest.TestCase):
         self.assertEqual(body, "<html>Bad Gateway</html>")
         self.assertEqual(captured["payload"]["transcription"], "apple peel")
         self.assertEqual(captured["payload"]["total_weight"], 1.0)
+        self.assertNotIn("userTrigger", captured["payload"])
 
 
 if __name__ == "__main__":

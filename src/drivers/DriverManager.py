@@ -25,7 +25,6 @@ class DriverManager:
         self.sensors: list[DriverBase] = list(sensors)
         self.proccessList: list[ThreadedDriver] = []
         self.data = {}
-        self.timeTriggers = {}
 
         logging.info("Waiting for proccesses to initialize...")
 
@@ -63,7 +62,8 @@ class DriverManager:
 
         # We know that calibration status is set during initializtion, so no need for time-delay loop
         # Verify that BME688 is calibrated
-        self.isBMECalibrated = self.data["BME688"]["data"]["calibrated"].value
+        bme_calibrated = self.data.get("BME688", {}).get("data", {}).get("calibrated")
+        self.isBMECalibrated = bme_calibrated.value if bme_calibrated is not None else 0
 
         # If not all initailized tell us which ones
         if not self.allProcsInitialized:
@@ -74,11 +74,6 @@ class DriverManager:
             logging.error(output)
         else:
             logging.info("All proccesses initialized succssessfully")
-
-        self.data["DriverManager"] = {}
-        self.data["DriverManager"]["data"] = {}
-        self.data["DriverManager"]["data"]["userTrigger"] = False
-        self.data["DriverManager"]["events"] = {}
 
         self.createJSONFormattedDict()
 

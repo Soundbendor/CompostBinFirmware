@@ -41,7 +41,6 @@ class FakeManager:
         self.events_cleared: list[str] = []
         self._active_events: set[str] = set()
         self._data = {
-            "DriverManager": {"data": {"userTrigger": False}},
             "NAU7802": {
                 "data": {
                     "weight": Value("d", 125.0),
@@ -55,7 +54,6 @@ class FakeManager:
 
     def getJSON(self):
         return {
-            "DriverManager": {"data": {"userTrigger": self._data["DriverManager"]["data"]["userTrigger"]}},
             "NAU7802": {
                 "data": {
                     "weight": self._data["NAU7802"]["data"]["weight"].value,
@@ -110,7 +108,7 @@ def test_collect_data_waits_for_camera_ready_and_enqueues_on_success():
     mlx_child.send({"heatmapImage": "../data/heat.jpg"})
 
     with patch.object(module.time, "sleep"):
-        ok = controller.collectData(triggeredByLid=True)
+        ok = controller.collectData()
 
     assert ok is True
     assert "LEDDriver.CAMERA_READY" in controller.manager.events_cleared
@@ -150,7 +148,7 @@ def test_collect_data_proceeds_after_camera_ready_timeout():
     with patch.object(module, "CAMERA_LED_READY_TIMEOUT_SECONDS", 0.0), patch.object(
         module.time, "sleep"
     ):
-        ok = controller.collectData(triggeredByLid=False)
+        ok = controller.collectData()
 
     assert ok is True
     assert "Realsense.CAPTURE" in controller.manager.events_set
@@ -175,7 +173,7 @@ def test_collect_data_aborts_cleanly_and_cleans_partial_files_on_realsense_error
     mlx_child.send({"heatmapImage": str(heat_file)})
 
     with patch.object(module.time, "sleep"):
-        ok = controller.collectData(triggeredByLid=True)
+        ok = controller.collectData()
 
     assert ok is False
     assert not voice_file.exists()

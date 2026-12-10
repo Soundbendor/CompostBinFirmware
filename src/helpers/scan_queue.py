@@ -64,13 +64,6 @@ def classify_upload_failure(response_code: int, response_str: str = "") -> str:
     return "retryable"
 
 
-def _is_user_triggered(data: dict[str, Any]) -> bool:
-    try:
-        return bool(data["DriverManager"]["data"]["userTrigger"])
-    except (KeyError, TypeError):
-        return False
-
-
 def _existing_transcription(data: dict[str, Any]) -> str | None:
     try:
         text = data["SoundController"]["data"].get("TranscribedText")
@@ -99,7 +92,7 @@ class ScanRecord:
 
     @property
     def needs_transcription(self) -> bool:
-        return self.transcription is None and _is_user_triggered(self.payload)
+        return self.transcription is None
 
     def upload_data(self) -> dict[str, Any]:
         data = dict(self.payload)
@@ -205,10 +198,7 @@ class OfflineScanQueue:
     def enqueue(
         self, uid: str, file_names: dict[str, str], data: dict[str, Any]
     ) -> None:
-        if not _is_user_triggered(data):
-            transcription: str | None = ""
-        else:
-            transcription = _existing_transcription(data)
+        transcription = _existing_transcription(data)
 
         with self._conn:
             self._conn.execute(

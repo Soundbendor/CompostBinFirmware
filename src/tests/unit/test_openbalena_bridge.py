@@ -253,7 +253,6 @@ class ScanPayloadBalenaUuidTests(unittest.TestCase):
                 }
             },
             "SoundController": {"data": {"TranscribedText": "fixture food description"}},
-            "DriverManager": {"data": {"userTrigger": True}},
         }
         return file_names, sensor_data
 
@@ -315,6 +314,7 @@ class ScanPayloadBalenaUuidTests(unittest.TestCase):
         )
 
         self.assertEqual(payload["balena_uuid"], "0123456789abcdef0123456789abcdef")
+        self.assertNotIn("userTrigger", payload)
         self.assertEqual(set(payload.keys()), set(fixture.keys()))
         self.assertEqual(payload, fixture)
 

@@ -258,7 +258,6 @@ class RequestHandler:
             "co2_eq": float(data["BME688"]["data"]["CO2-eq"]),
             "tvoc": float(data["BME688"]["data"]["bVOC-eq"]),
             "transcription": str(data["SoundController"]["data"]["TranscribedText"]),
-            "userTrigger": bool(data["DriverManager"]["data"]["userTrigger"]),
             "deviceID": str(self.serial),
             "commitID": None,
             "balena_uuid": (os.getenv("BALENA_DEVICE_UUID") or "").strip() or None,

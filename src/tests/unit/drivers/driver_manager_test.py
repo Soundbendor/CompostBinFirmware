@@ -51,7 +51,7 @@ class NeverInitializedFakeThreadedDriver(FakeThreadedDriver):
 
 
 def test_constructor_formats_sensor_data_and_events():
-    # Constructor should wrap sensor events/data and create the DriverManager bookkeeping dict
+    # Constructor should wrap sensor events and data without legacy interval-trigger state
     sensor = FakeSensor(event_names=("PING", "PONG"))
 
     with patch("drivers.DriverManager.ThreadedDriver", FakeThreadedDriver):
@@ -71,8 +71,8 @@ def test_constructor_formats_sensor_data_and_events():
     assert sensor_events["PONG"][0].is_set() is False
     assert sensor_events["PONG"][1] is None
 
-    assert manager.data["DriverManager"]["data"]["userTrigger"] is False
-    assert manager.data["DriverManager"]["events"] == {}
+    assert "DriverManager" not in manager.data
+    assert not hasattr(manager, "timeTriggers")
 
 
 def test_set_get_and_clear_event():
@@ -163,7 +163,7 @@ def test_get_json_updates_values_event_states_and_callback_names():
     assert json_data["FakeSensor"]["data"]["initialized"] == 1
     assert json_data["FakeSensor"]["events"]["PING"][0] is True
     assert json_data["FakeSensor"]["events"]["PING"][1] == "on_ping"
-    assert json_data["DriverManager"]["data"]["userTrigger"] is False
+    assert "DriverManager" not in json_data
 
 
 def test_kill_calls_kill_on_all_threaded_drivers():

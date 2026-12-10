@@ -45,7 +45,6 @@ SCAN_FIELDS = {
     "co2_eq",
     "tvoc",
     "transcription",
-    "userTrigger",
     "deviceID",
     "commitID",
     "balena_uuid",
@@ -117,8 +116,6 @@ def validate_json_fixtures() -> int:
         for field in SCAN_NUMBER_FIELDS
     ):
         fail("scan_payload.json numeric fields have an unexpected type")
-    if not isinstance(scan["userTrigger"], bool):
-        fail("scan_payload.json userTrigger must be a boolean")
     if scan["commitID"] is not None and not isinstance(scan["commitID"], str):
         fail("scan_payload.json commitID must be null or a string")
     if scan["balena_uuid"] is not None and not isinstance(scan["balena_uuid"], str):
