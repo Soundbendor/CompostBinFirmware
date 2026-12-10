@@ -10,7 +10,6 @@ from time import time
 import httpx
 
 from drivers.DeviceKeyManager import DeviceKeyManager
-from helpers.scan_queue import extract_scan_payload
 
 
 TWO_HOURS_SECONDS = 7200
@@ -267,23 +266,22 @@ class RequestHandler:
             "accept": "application/json",
         }
 
-        fields = extract_scan_payload(data)
         payload = {
             "colorImage": str(basenames["colorImage"]),
             "depthImage": str(basenames["depthImage"]),
             "heatmapImage": str(basenames["heatmapImage"]),
             "topologyMap": str(basenames["topologyMap"]),
             "voiceRecording": str(basenames["voiceRecording"]),
-            "total_weight": float(fields["total_weight"]),
-            "weight_delta": float(fields["weight_delta"]),
-            "temperature": float(fields["temperature"]),
-            "pressure": float(fields["pressure"]),
-            "humidity": float(fields["humidity"]),
-            "iaq": float(fields["iaq"]),
-            "co2_eq": float(fields["co2_eq"]),
-            "tvoc": float(fields["tvoc"]),
-            "transcription": str(fields.get("transcription") or ""),
-            "userTrigger": bool(fields["userTrigger"]),
+            "total_weight": float(data["NAU7802"]["data"]["weight"]),
+            "weight_delta": float(data["NAU7802"]["data"]["weight_delta"]),
+            "temperature": float(data["BME688"]["data"]["temperature(c)"]),
+            "pressure": float(data["BME688"]["data"]["pressure(kpa)"]),
+            "humidity": float(data["BME688"]["data"]["humidity(%rh)"]),
+            "iaq": float(data["BME688"]["data"]["iaq"]),
+            "co2_eq": float(data["BME688"]["data"]["CO2-eq"]),
+            "tvoc": float(data["BME688"]["data"]["bVOC-eq"]),
+            "transcription": str(data["SoundController"]["data"]["TranscribedText"]),
+            "userTrigger": bool(data["DriverManager"]["data"]["userTrigger"]),
             "deviceID": str(self.serial),
             "commitID": None,
             "balena_uuid": (os.getenv("BALENA_DEVICE_UUID") or "").strip() or None,

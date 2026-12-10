@@ -64,48 +64,19 @@ def classify_upload_failure(response_code: int, response_str: str = "") -> str:
     return "retryable"
 
 
-def extract_scan_payload(data: dict[str, Any]) -> dict[str, Any]:
-    """
-    Project a nested ``DriverManager.getJSON()`` snapshot down to the flat
-    scalar fields required by ``POST /api/scan`` (passes flat dicts through).
-    """
-    if (
-        "DriverManager" not in data
-        and "NAU7802" not in data
-        and "BME688" not in data
-        and "SoundController" not in data
-    ):
-        return dict(data)
+def _is_user_triggered(data: dict[str, Any]) -> bool:
+    try:
+        return bool(data["DriverManager"]["data"]["userTrigger"])
+    except (KeyError, TypeError):
+        return False
 
-    nau = data.get("NAU7802", {}).get("data", {})
-    bme = data.get("BME688", {}).get("data", {})
-    dm = data.get("DriverManager", {}).get("data", {})
-    sound = data.get("SoundController", {}).get("data", {})
 
-    payload: dict[str, Any] = {
-        "userTrigger": bool(dm.get("userTrigger", False)),
-    }
-    if "weight" in nau:
-        payload["total_weight"] = float(nau["weight"])
-    if "weight_delta" in nau:
-        payload["weight_delta"] = float(nau["weight_delta"])
-    if "temperature(c)" in bme:
-        payload["temperature"] = float(bme["temperature(c)"])
-    if "pressure(kpa)" in bme:
-        payload["pressure"] = float(bme["pressure(kpa)"])
-    if "humidity(%rh)" in bme:
-        payload["humidity"] = float(bme["humidity(%rh)"])
-    if "iaq" in bme:
-        payload["iaq"] = float(bme["iaq"])
-    if "CO2-eq" in bme:
-        payload["co2_eq"] = float(bme["CO2-eq"])
-    if "bVOC-eq" in bme:
-        payload["tvoc"] = float(bme["bVOC-eq"])
-
-    text = sound.get("TranscribedText")
-    if isinstance(text, str) and text:
-        payload["transcription"] = text
-    return payload
+def _existing_transcription(data: dict[str, Any]) -> str | None:
+    try:
+        text = data["SoundController"]["data"].get("TranscribedText")
+    except (KeyError, TypeError, AttributeError):
+        return None
+    return text if isinstance(text, str) and text else None
 
 
 def missing_media_files(file_names: dict[str, Any]) -> list[str]:
@@ -128,10 +99,16 @@ class ScanRecord:
 
     @property
     def needs_transcription(self) -> bool:
-        return self.transcription is None and bool(self.payload.get("userTrigger"))
+        return self.transcription is None and _is_user_triggered(self.payload)
 
     def upload_data(self) -> dict[str, Any]:
-        return {**self.payload, "transcription": self.transcription or ""}
+        data = dict(self.payload)
+        sound = dict(data.get("SoundController") or {})
+        sound_data = dict(sound.get("data") or {})
+        sound_data["TranscribedText"] = self.transcription or ""
+        sound["data"] = sound_data
+        data["SoundController"] = sound
+        return data
 
 
 def _quarantine_file(path: str) -> None:
@@ -228,14 +205,10 @@ class OfflineScanQueue:
     def enqueue(
         self, uid: str, file_names: dict[str, str], data: dict[str, Any]
     ) -> None:
-        payload = extract_scan_payload(data)
-        existing_text = payload.pop("transcription", None)
-        if not payload.get("userTrigger"):
+        if not _is_user_triggered(data):
             transcription: str | None = ""
-        elif isinstance(existing_text, str) and existing_text:
-            transcription = existing_text
         else:
-            transcription = None
+            transcription = _existing_transcription(data)
 
         with self._conn:
             self._conn.execute(
@@ -245,7 +218,7 @@ class OfflineScanQueue:
                 (
                     uid,
                     json.dumps(file_names),
-                    json.dumps(payload),
+                    json.dumps(data),
                     transcription,
                     self._clock(),
                 ),

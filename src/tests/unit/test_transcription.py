@@ -276,7 +276,10 @@ class PublisherTranscriptionTests(unittest.TestCase):
             factory.return_value.transcribe.return_value = "apple peel"
             restarted.initialize()
             restarted.measure()
-        self.assertEqual(self.requests.uploads[0][1]["transcription"], "apple peel")
+        self.assertEqual(
+            self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
+            "apple peel",
+        )
         self.assertEqual(restarted.queue.pending_uids(), set())
         self.assertTrue(all(not Path(path).exists() for path in files.values()))
 
@@ -324,7 +327,10 @@ class PublisherTranscriptionTests(unittest.TestCase):
                         worker.run()
         self.assertEqual(iterations, 2)
         self.assertEqual(len(self.requests.uploads), 1)
-        self.assertEqual(self.requests.uploads[0][1]["transcription"], "apple peel")
+        self.assertEqual(
+            self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
+            "apple peel",
+        )
         self.assertTrue(publisher.dataQueue.empty())
 
     def test_files_deleted_only_after_ack_and_transcription_not_recomputed(self):
@@ -433,7 +439,10 @@ class PublisherTranscriptionTests(unittest.TestCase):
             restarted.measure()
         factory.return_value.transcribe.assert_not_called()
         self.assertEqual(len(self.requests.uploads), 2)
-        self.assertEqual(self.requests.uploads[1][1]["transcription"], "")
+        self.assertEqual(
+            self.requests.uploads[1][1]["SoundController"]["data"]["TranscribedText"],
+            "",
+        )
         self.assertTrue(all(not Path(path).exists() for path in files.values()))
 
     def test_non_user_triggered_scan_does_not_leak_previous_transcription(self):
@@ -449,8 +458,14 @@ class PublisherTranscriptionTests(unittest.TestCase):
         publisher.measure()
 
         self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
-        self.assertEqual(self.requests.uploads[0][1]["transcription"], "banana peel")
-        self.assertEqual(self.requests.uploads[1][1]["transcription"], "")
+        self.assertEqual(
+            self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
+            "banana peel",
+        )
+        self.assertEqual(
+            self.requests.uploads[1][1]["SoundController"]["data"]["TranscribedText"],
+            "",
+        )
 
     def test_terminal_4xx_and_missing_files_dead_letter_without_deleting_media(self):
         for status_code in (400, 422):
@@ -599,7 +614,7 @@ class RequestHandlerStatusCodeAndPayloadTests(unittest.TestCase):
             file_names[field] = str(p)
         return file_names
 
-    def test_accepts_flat_payload_and_preserves_non_json_http_status_code(self):
+    def test_preserves_non_json_http_status_code(self):
         captured = {}
 
         class FakeNonJsonResponse:
@@ -628,17 +643,20 @@ class RequestHandlerStatusCodeAndPayloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
             file_names = self._build_files(tmp_path)
-            flat_data = {
-                "total_weight": 1.0,
-                "weight_delta": 0.5,
-                "temperature": 20.0,
-                "pressure": 101.0,
-                "humidity": 50.0,
-                "iaq": 25.0,
-                "co2_eq": 500.0,
-                "tvoc": 0.5,
-                "transcription": "apple peel",
-                "userTrigger": True,
+            sensor_data = {
+                "NAU7802": {"data": {"weight": 1.0, "weight_delta": 0.5}},
+                "BME688": {
+                    "data": {
+                        "temperature(c)": 20.0,
+                        "pressure(kpa)": 101.0,
+                        "humidity(%rh)": 50.0,
+                        "iaq": 25.0,
+                        "CO2-eq": 500.0,
+                        "bVOC-eq": 0.5,
+                    }
+                },
+                "SoundController": {"data": {"TranscribedText": "apple peel"}},
+                "DriverManager": {"data": {"userTrigger": True}},
             }
             env = {
                 "ENDPOINT": "api.example.invalid",
@@ -652,7 +670,7 @@ class RequestHandlerStatusCodeAndPayloadTests(unittest.TestCase):
             ):
                 manager = DeviceKeyManager(data_dir=str(tmp_path), environ=env)
                 handler = RequestHandler(dataDir=str(tmp_path), key_manager=manager)
-                ok, status_code, body = handler.sendAPIRequest(file_names, flat_data)
+                ok, status_code, body = handler.sendAPIRequest(file_names, sensor_data)
 
         self.assertFalse(ok)
         self.assertEqual(status_code, 502)

@@ -49,7 +49,7 @@ The names `ThreadedDriver` and `proccessList` are historical: these workers are 
 2. Audio recording and the two camera capture events start.
 3. The controller waits for all capture events to clear and receives three filename dictionaries through pipes.
 4. After load-cell debounce, the controller snapshots the shared data and queues a packet with a generated UUID.
-5. `AsyncPublisher` persists the flat scan record into `../data/queue.db` via `OfflineScanQueue`, transcribes user-triggered audio once (caching the result), and sends the multipart request.
+5. `AsyncPublisher` persists the scan record into `../data/queue.db` via `OfflineScanQueue`, transcribes user-triggered audio once (caching the result), and sends the multipart request.
 6. On the API's success response, `OfflineScanQueue` commits removal before local media files are deleted. Retryable and auth-blocked failures remain queued with in-memory exponential backoff; terminal 4xx/missing-file failures are dead-lettered without deleting media.
 
 The exact external contract is documented in [the scan upload protocol](protocols/scan-upload.md).

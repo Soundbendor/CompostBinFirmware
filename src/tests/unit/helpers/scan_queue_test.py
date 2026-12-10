@@ -7,7 +7,6 @@ import unittest
 from helpers.scan_queue import (
     OfflineScanQueue,
     classify_upload_failure,
-    extract_scan_payload,
     missing_media_files,
 )
 
@@ -73,25 +72,21 @@ class OfflineScanQueueTests(unittest.TestCase):
             "LEDDriver": {"data": {"initialized": 1}, "events": {"CAMERA": [False, None]}},
         }
 
-    def test_extract_scan_payload_strips_superfluous_driver_fields(self):
-        flat = extract_scan_payload(self.sample_nested_data(user_trigger=True, text="peel"))
-        self.assertEqual(
-            flat,
-            {
-                "userTrigger": True,
-                "total_weight": 100.5,
-                "weight_delta": 12.25,
-                "temperature": 22.0,
-                "pressure": 101.2,
-                "humidity": 55.0,
-                "iaq": 40.0,
-                "co2_eq": 600.0,
-                "tvoc": 0.5,
-                "transcription": "peel",
-            },
-        )
-        # Flat dict passes through unchanged.
-        self.assertEqual(extract_scan_payload(flat), flat)
+    def test_enqueue_preserves_incoming_data_and_injects_transcription(self):
+        q = self.make_queue()
+        incoming = self.sample_nested_data(user_trigger=True, text="")
+        incoming["BME688"]["data"]["iaq_accuracy"] = 3
+        q.enqueue("scan-raw", self.sample_files("scan-raw"), incoming)
+
+        rec = q.get("scan-raw")
+        self.assertEqual(rec.payload, incoming)
+        self.assertTrue(rec.needs_transcription)
+
+        q.save_transcription("scan-raw", "apple peel")
+        rec = q.get("scan-raw")
+        upload = rec.upload_data()
+        self.assertEqual(upload["BME688"]["data"]["iaq_accuracy"], 3)
+        self.assertEqual(upload["SoundController"]["data"]["TranscribedText"], "apple peel")
 
     def test_classify_upload_failure_buckets(self):
         for code in (401, 403):
