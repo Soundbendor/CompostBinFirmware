@@ -25,7 +25,6 @@ from helpers.scan_queue import (
     DEFAULT_JITTER_RATIO,
     DEFAULT_RETRY_BASE_SECONDS,
     DEFAULT_RETRY_MAX_SECONDS,
-    LEGACY_CACHE_PATH,
     OfflineScanQueue,
     ScanRecord,
     classify_upload_failure,
@@ -48,7 +47,6 @@ class AsyncPublisher(DriverBase):
         dataQueue: Queue,
         *,
         db_path: str = DEFAULT_DB_PATH,
-        legacy_cache_path: str | None = LEGACY_CACHE_PATH,
         queue_poll_timeout: float = DEFAULT_QUEUE_POLL_TIMEOUT_SECONDS,
         retry_base_seconds: float = DEFAULT_RETRY_BASE_SECONDS,
         retry_max_seconds: float = DEFAULT_RETRY_MAX_SECONDS,
@@ -68,7 +66,6 @@ class AsyncPublisher(DriverBase):
         self.dataQueue = dataQueue
 
         self.db_path = db_path
-        self.legacy_cache_path = legacy_cache_path
         self.queue_poll_timeout = max(0.0, float(queue_poll_timeout))
         self.retry_base_seconds = retry_base_seconds
         self.retry_max_seconds = retry_max_seconds
@@ -85,7 +82,6 @@ class AsyncPublisher(DriverBase):
         if self.queue is None:
             self.queue = OfflineScanQueue(
                 self.db_path,
-                legacy_cache_path=self.legacy_cache_path,
                 retry_base_seconds=self.retry_base_seconds,
                 retry_max_seconds=self.retry_max_seconds,
                 auth_backoff_base_seconds=self.auth_backoff_base_seconds,

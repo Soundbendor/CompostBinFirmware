@@ -1,6 +1,6 @@
 """
 SQLite-backed offline scan queue with exponential backoff, failure classification,
-dead-lettering, and one-time migration from legacy ``cachedData.dat`` files.
+and dead-lettering.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from time import monotonic
 from typing import Any, Callable
 
 DEFAULT_DB_PATH = "../data/queue.db"
-LEGACY_CACHE_PATH = "../data/cachedData.dat"
 
 REQUIRED_FILE_KEYS = (
     "colorImage",
@@ -165,7 +164,6 @@ class OfflineScanQueue:
         self,
         db_path: str = DEFAULT_DB_PATH,
         *,
-        legacy_cache_path: str | None = LEGACY_CACHE_PATH,
         retry_base_seconds: float = DEFAULT_RETRY_BASE_SECONDS,
         retry_max_seconds: float = DEFAULT_RETRY_MAX_SECONDS,
         auth_backoff_base_seconds: float = DEFAULT_AUTH_BACKOFF_BASE_SECONDS,
@@ -175,7 +173,6 @@ class OfflineScanQueue:
         jitter_fn: Callable[[float, float], float] = random.uniform,
     ) -> None:
         self.db_path = db_path
-        self.legacy_cache_path = legacy_cache_path
         self.retry_base_seconds = max(0.0, float(retry_base_seconds))
         self.retry_max_seconds = max(self.retry_base_seconds, float(retry_max_seconds))
         self.auth_backoff_base_seconds = max(0.0, float(auth_backoff_base_seconds))
@@ -194,9 +191,6 @@ class OfflineScanQueue:
         self._rotated_order: dict[str, int] = {}
         self._rotation_seq: int = 0
         self._conn = self._open_db()
-
-        if self.legacy_cache_path:
-            self._migrate_legacy_cache(self.legacy_cache_path)
 
     def _open_db(self) -> sqlite3.Connection:
         db_dir = os.path.dirname(self.db_path) or "."
@@ -219,70 +213,6 @@ class OfflineScanQueue:
             conn.executescript(_SCHEMA_SQL)
             conn.commit()
             return conn
-
-    def _migrate_legacy_cache(self, path: str) -> None:
-        if not os.path.exists(path):
-            return
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                loaded = json.load(handle)
-        except (OSError, ValueError):
-            _quarantine_file(path)
-            return
-
-        if not isinstance(loaded, dict):
-            _quarantine_file(path)
-            return
-
-        now = self._clock()
-        with self._conn:
-            for idx, (uid, entry) in enumerate(loaded.items()):
-                if (
-                    not isinstance(entry, dict)
-                    or not isinstance(entry.get("fileNames"), dict)
-                    or not isinstance(entry.get("data"), dict)
-                ):
-                    logging.error(
-                        "Migrating malformed legacy scan %s as dead-letter.", uid
-                    )
-                    self._conn.execute(
-                        "INSERT OR IGNORE INTO scans "
-                        "(uid, files_json, payload_json, transcription, dead_letter, created_at) "
-                        "VALUES (?, ?, ?, ?, 1, ?)",
-                        (uid, "{}", "{}", "", now + idx * 1e-6),
-                    )
-                    continue
-
-                payload = extract_scan_payload(entry["data"])
-                existing_text = payload.pop("transcription", None)
-                if not payload.get("userTrigger"):
-                    transcription: str | None = ""
-                elif entry.get("transcribed") is True:
-                    transcription = existing_text if isinstance(existing_text, str) else ""
-                elif isinstance(existing_text, str) and existing_text:
-                    transcription = existing_text
-                else:
-                    transcription = None
-
-                is_dead = 1 if entry.get("status") == "dead_letter" else 0
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO scans "
-                    "(uid, files_json, payload_json, transcription, dead_letter, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        uid,
-                        json.dumps(entry["fileNames"]),
-                        json.dumps(payload),
-                        transcription,
-                        is_dead,
-                        now + idx * 1e-6,
-                    ),
-                )
-
-        try:
-            os.remove(path)
-        except OSError as exc:
-            logging.warning("Unable to remove migrated legacy cache %s: %s", path, exc)
 
     def close(self) -> None:
         if self._conn is not None:

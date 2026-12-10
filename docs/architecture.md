@@ -37,7 +37,7 @@ The names `ThreadedDriver` and `proccessList` are historical: these workers are 
 | `DriverManager` | Creates shared data/events, starts workers, exposes events, and serializes the nested state into JSON-compatible values. |
 | Sensor drivers | Initialize hardware, update shared values, react to capture/control events, and write media under the persistent data directory. |
 | `AsyncPublisher` | Coordinates local Whisper transcription, `OfflineScanQueue` delivery, upload retries, and post-acknowledgement media cleanup. |
-| `OfflineScanQueue` (`src/helpers/scan_queue.py`) | Persists pending and dead-lettered scan records in SQLite WAL (`/firmware/data/queue.db`), migrates legacy `cachedData.dat` on startup, and tracks in-memory exponential backoff and auth-blocked state. |
+| `OfflineScanQueue` (`src/helpers/scan_queue.py`) | Persists pending and dead-lettered scan records in SQLite WAL (`/firmware/data/queue.db`) and tracks in-memory exponential backoff, queue rotation, and auth-blocked state. |
 | `WiFiManager` and `BluetoothDriver` | Call NetworkManager commands, advertise GATT services, accept setup values, and report connection state. |
 | `RequestHandler` | Builds the server URL, reads or lazily self-enrolls API credentials via `DeviceKeyManager`, creates the multipart request, and sends heartbeat/upload requests. |
 | `DeviceKeyManager` | Resolves `FASTAPI_KEY` from the environment or `/firmware/data/api_credentials.json`, or performs one-time TLS-verified self-enrollment against `/api/auth/enroll` using `BALENA_DEVICE_UUID` and `BALENA_API_KEY` under an inter-process lock. |
@@ -82,7 +82,7 @@ Reporting runs on its own worker thread inside `BalenaTagReporter`, is created d
 - `CalibrationDetails.json` supplies the NAU7802 calibration factor.
 - `/firmware/data/bme688_state.txt` stores BME688/BSEC calibration state. Completed calibrations are written to a temporary file in the same directory and moved into place atomically, so a failed write leaves the previous valid curve readable.
 - `/firmware/data/config.json` stores the muted preference.
-- `/firmware/data/queue.db` (SQLite WAL mode) stores the offline scan queue and dead-lettered records. On startup, any legacy `/firmware/data/cachedData.dat` is migrated once and removed (or quarantined to `cachedData.dat.corrupt` if malformed).
+- `/firmware/data/queue.db` (SQLite WAL mode) stores the offline scan queue and dead-lettered records.
 - `/firmware/data/api_credentials.json` (`0600`) stores the device's self-enrolled or BLE-configured FastAPI key across restarts and worker processes (protected from `DebugService` cache clearing).
 
 `FASTAPI_KEY` environment variables still take precedence when present for backwards compatibility. When unset, `DeviceKeyManager` coordinates one-time enrollment across `AsyncPublisher` and `BluetoothDriver` using `/firmware/data/api_credentials.lock`.

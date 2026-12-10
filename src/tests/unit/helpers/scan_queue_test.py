@@ -1,8 +1,6 @@
 """Unit tests for the SQLite-backed OfflineScanQueue helper."""
 
-import json
 from pathlib import Path
-import sqlite3
 import tempfile
 import unittest
 
@@ -32,12 +30,10 @@ class OfflineScanQueueTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.data_dir = Path(self.temp.name)
         self.db_path = self.data_dir / "queue.db"
-        self.legacy_path = self.data_dir / "cachedData.dat"
 
     def make_queue(self, clock=None, **kwargs) -> OfflineScanQueue:
         q = OfflineScanQueue(
             str(self.db_path),
-            legacy_cache_path=str(self.legacy_path),
             clock=clock or FakeClock(),
             jitter_fn=kwargs.pop("jitter_fn", lambda _lo, _hi: 1.0),
             **kwargs,
@@ -183,45 +179,6 @@ class OfflineScanQueueTests(unittest.TestCase):
         self.assertTrue(q.unblock_if_key_changed("new-key"))
         self.assertFalse(q.has_auth_blocked())
         self.assertEqual(q.next_due().uid, "s1")
-
-    def test_migrates_legacy_cached_data_and_preserves_state(self):
-        files_pending = self.sample_files("legacy-pending")
-        files_silent = self.sample_files("legacy-silent")
-        files_dead = self.sample_files("legacy-dead")
-        legacy_payload = {
-            "legacy-pending": {
-                "fileNames": files_pending,
-                "data": self.sample_nested_data(user_trigger=True, text=""),
-            },
-            "legacy-silent": {
-                "fileNames": files_silent,
-                "data": self.sample_nested_data(user_trigger=True, text=""),
-                "transcribed": True,
-            },
-            "legacy-dead": {
-                "fileNames": files_dead,
-                "data": self.sample_nested_data(user_trigger=False),
-                "status": "dead_letter",
-            },
-        }
-        self.legacy_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
-
-        q = self.make_queue()
-        self.assertFalse(self.legacy_path.exists())
-        self.assertEqual(q.pending_uids(), {"legacy-pending", "legacy-silent"})
-        self.assertEqual(q.dead_letter_uids(), {"legacy-dead"})
-        self.assertTrue(q.get("legacy-pending").needs_transcription)
-        self.assertFalse(q.get("legacy-silent").needs_transcription)
-        self.assertEqual(q.get("legacy-silent").transcription, "")
-
-    def test_corrupt_legacy_cache_is_quarantined_not_wiped(self):
-        self.legacy_path.write_text("{corrupt json", encoding="utf-8")
-        q = self.make_queue()
-        self.assertEqual(q.pending_uids(), set())
-        self.assertFalse(self.legacy_path.exists())
-        quarantined = Path(f"{self.legacy_path}.corrupt")
-        self.assertTrue(quarantined.exists())
-        self.assertEqual(quarantined.read_text(encoding="utf-8"), "{corrupt json")
 
     def test_corrupt_sqlite_db_is_quarantined_and_recreated(self):
         self.db_path.write_bytes(b"not a valid sqlite database")
