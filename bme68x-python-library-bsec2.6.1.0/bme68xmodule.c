@@ -1,5 +1,6 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <math.h>
 #include "structmember.h"
 #include "internal_functions.h"
 
@@ -33,21 +34,40 @@ FILE *bsec_conf;
 
 static PyObject *bmeError;
 
+static int8_t clamp_amb_temp(float temp_c)
+{
+    if (!isfinite(temp_c))
+    {
+        return 25;
+    }
+    if (temp_c < -40.0f)
+    {
+        return -40;
+    }
+    if (temp_c > 85.0f)
+    {
+        return 85;
+    }
+    return (int8_t)lroundf(temp_c);
+}
+
 typedef struct
 {
     PyObject_HEAD
-        uint8_t linux_device;
-    int8_t temp_offset;
+    int linux_device;
+    float temp_offset;
     struct bme68x_dev bme;
     struct bme68x_conf conf;
     struct bme68x_heatr_conf heatr_conf;
+    uint16_t heatr_temp_prof[10];
+    uint16_t heatr_dur_prof[10];
     struct bme68x_data *data;
     struct bme68x_data data_backup;
     int64_t timestamp_backup;
     uint32_t del_period;
-    uint32_t time_ms;
+    uint64_t time_ms;
     uint8_t n_fields;
-    uint64_t next_call;
+    int64_t next_call;
     uint8_t last_meas_index;
     int8_t rslt;
     uint8_t op_mode;
@@ -58,6 +78,16 @@ typedef struct
 static void
 bme68x_dealloc(BMEObject *self)
 {
+    if (self->linux_device >= 0)
+    {
+        close(self->linux_device);
+        self->linux_device = -1;
+    }
+    if (self->data != NULL)
+    {
+        free(self->data);
+        self->data = NULL;
+    }
     Py_TYPE(self)->tp_free((PyObject *)self);
 }
 
@@ -68,10 +98,10 @@ bme68x_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
     self = (BMEObject *)type->tp_alloc(type, 0);
     if (self != NULL)
     {
-        self->linux_device = 0;
-        self->temp_offset = 5;
+        self->linux_device = -1;
+        self->temp_offset = 0.0f;
 
-        self->bme.amb_temp = 0;
+        self->bme.amb_temp = 25;
         self->bme.calib.par_gh1 = 0;
         self->bme.calib.par_gh2 = 0;
         self->bme.calib.par_gh3 = 0;
@@ -116,17 +146,23 @@ bme68x_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
         self->conf.filter = 0;
         self->conf.odr = 0;
 
+        memset(self->heatr_dur_prof, 0, sizeof(self->heatr_dur_prof));
+        memset(self->heatr_temp_prof, 0, sizeof(self->heatr_temp_prof));
         self->heatr_conf.enable = 0;
         self->heatr_conf.heatr_dur = 0;
-        uint16_t heatr_dur_prof[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-        self->heatr_conf.heatr_dur_prof = heatr_dur_prof;
+        self->heatr_conf.heatr_dur_prof = self->heatr_dur_prof;
         self->heatr_conf.heatr_temp = 0;
-        uint16_t heatr_temp_prof[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-        self->heatr_conf.heatr_temp_prof = heatr_temp_prof;
+        self->heatr_conf.heatr_temp_prof = self->heatr_temp_prof;
         self->heatr_conf.profile_len = 0;
         self->heatr_conf.shared_heatr_dur = 0;
 
         self->data = malloc(sizeof(struct bme68x_data) * 3);
+        if (self->data == NULL)
+        {
+            Py_DECREF(self);
+            return PyErr_NoMemory();
+        }
+        memset(self->data, 0, sizeof(struct bme68x_data) * 3);
 
         self->data_backup.status = 0;
         self->data_backup.gas_index = 0;
@@ -167,37 +203,67 @@ bme68x_init_type(BMEObject *self, PyObject *args, PyObject *kwds)
     static char *kwlist1[] = {"i2c_addr", NULL};
     static char *kwlist2[] = {"i2c_addr", "debug_mode", NULL};
 
+    if (self->linux_device >= 0)
+    {
+        close(self->linux_device);
+        self->linux_device = -1;
+    }
+
     self->linux_device = open(I2C_PORT_1, O_RDWR);
+    if (self->linux_device < 0)
+    {
+        perror("open I2C bus");
+        PyErr_SetString(bmeError, "Failed to open I2C bus");
+        return -1;
+    }
+    self->bme.intf_ptr = &(self->linux_device);
+
     Py_ssize_t size = PyTuple_Size(args);
-    uint8_t i2c_addr;
+    uint8_t i2c_addr = 0;
 
     switch (size)
     {
     case 1:
         self->debug_mode = 0;
-        PyArg_ParseTupleAndKeywords(args, kwds, "|b", kwlist1, &i2c_addr);
-        if (ioctl(*((uint8_t *)self->bme.intf_ptr), I2C_SLAVE, i2c_addr) < 0)
+        if (!PyArg_ParseTupleAndKeywords(args, kwds, "|b", kwlist1, &i2c_addr))
+        {
+            close(self->linux_device);
+            self->linux_device = -1;
+            return -1;
+        }
+        if (ioctl(self->linux_device, I2C_SLAVE, i2c_addr) < 0)
         {
             perror("wrong I2C adress");
+            close(self->linux_device);
+            self->linux_device = -1;
             PyErr_SetString(bmeError, "I2C device not found (check adress)");
             return -1;
         }
         break;
     case 2:
-        PyArg_ParseTupleAndKeywords(args, kwds, "|bb", kwlist2, &i2c_addr, &(self->debug_mode));
-        if (ioctl(*((uint8_t *)self->bme.intf_ptr), I2C_SLAVE, i2c_addr) < 0)
+        if (!PyArg_ParseTupleAndKeywords(args, kwds, "|bb", kwlist2, &i2c_addr, &(self->debug_mode)))
+        {
+            close(self->linux_device);
+            self->linux_device = -1;
+            return -1;
+        }
+        if (ioctl(self->linux_device, I2C_SLAVE, i2c_addr) < 0)
         {
             perror("wrong I2C adress");
+            close(self->linux_device);
+            self->linux_device = -1;
             PyErr_SetString(bmeError, "I2C device not found (check adress)");
             return -1;
         }
         break;
     default:
         self->debug_mode = 0;
-        if (ioctl(*((uint8_t *)self->bme.intf_ptr), I2C_SLAVE, BME68X_I2C_ADDR_LOW) < 0)
+        if (ioctl(self->linux_device, I2C_SLAVE, BME68X_I2C_ADDR_LOW) < 0)
         {
-            if (ioctl(*((uint8_t *)self->bme.intf_ptr), I2C_SLAVE, BME68X_I2C_ADDR_HIGH) < 0)
+            if (ioctl(self->linux_device, I2C_SLAVE, BME68X_I2C_ADDR_HIGH) < 0)
             {
+                close(self->linux_device);
+                self->linux_device = -1;
                 PyErr_SetString(bmeError, "Failed to open I2C device");
                 return -1;
             }
@@ -205,7 +271,7 @@ bme68x_init_type(BMEObject *self, PyObject *args, PyObject *kwds)
     }
     // Initialize BME68X sensor
     self->bme.intf = BME68X_I2C_INTF;
-    self->bme.amb_temp = 0;
+    self->bme.amb_temp = 25;
     self->bme.read = pi3g_read;
     self->bme.write = pi3g_write;
     self->bme.delay_us = pi3g_delay_us;
@@ -230,15 +296,19 @@ bme68x_init_type(BMEObject *self, PyObject *args, PyObject *kwds)
     else
     {
         perror("initialize BME68X");
+        close(self->linux_device);
+        self->linux_device = -1;
         PyErr_SetString(bmeError, "Could not initialize BME68X");
-        return self->rslt;
+        return -1;
     }
 #ifdef BSEC
     self->rslt = bsec_init();
     if (self->rslt != BSEC_OK)
     {
+        close(self->linux_device);
+        self->linux_device = -1;
         PyErr_SetString(bmeError, "Failed to initialize BSEC");
-        return self->rslt;
+        return -1;
     }
     bsec_version_t version;
     bsec_get_version(&version);
@@ -248,26 +318,27 @@ bme68x_init_type(BMEObject *self, PyObject *args, PyObject *kwds)
     }
 #endif
 
-    return self->rslt;
+    return 0;
 }
 
 static PyMemberDef bme68x_members[] = {
-    {"linux_device_handle", T_UBYTE, offsetof(BMEObject, linux_device), 0, "Linux address of the sensor device"},
-    {"temp_offset", T_BYTE, offsetof(BMEObject, temp_offset), 0, "temperature offset to be subtracted from 25 degC"},
+    {"linux_device_handle", T_INT, offsetof(BMEObject, linux_device), 0, "Linux file descriptor of the sensor device"},
+    {"temp_offset", T_FLOAT, offsetof(BMEObject, temp_offset), 0, "temperature offset in degC subtracted via BSEC_INPUT_HEATSOURCE"},
     {"bme68x", T_OBJECT_EX, offsetof(BMEObject, bme), 0, "BME68X sensor struct"},
     {"conf", T_OBJECT_EX, offsetof(BMEObject, conf), 0, "BME68X config struct"},
     {"heatr_conf", T_OBJECT_EX, offsetof(BMEObject, heatr_conf), 0, "BME68X heater config struct"},
     {"data", T_OBJECT_EX, offsetof(BMEObject, data), 0, "BME68X measurement data struct"},
     {"data_backup", T_OBJECT_EX, offsetof(BMEObject, data_backup), 0, "data backup in case of invalid data"},
     {"del_period", T_ULONG, offsetof(BMEObject, del_period), 0, "delay period"},
-    {"time_ms", T_ULONG, offsetof(BMEObject, time_ms), 0, "millisecond precision time stamp"},
+    {"time_ms", T_ULONGLONG, offsetof(BMEObject, time_ms), 0, "millisecond precision monotonic time stamp"},
     {"n_fields", T_UBYTE, offsetof(BMEObject, n_fields), 0, "number of data fields"},
-    {"next_call", T_LONGLONG, offsetof(BMEObject, next_call), 0, "nanosecond timestamp of next bsec_sensore_control call"},
+    {"next_call", T_LONGLONG, offsetof(BMEObject, next_call), 0, "nanosecond timestamp of next bsec_sensor_control call"},
     {"last_meas_index", T_UBYTE, offsetof(BMEObject, last_meas_index), 0, "index to track measurement order"},
     {"rslt", T_BYTE, offsetof(BMEObject, rslt), 0, "function execution result"},
     {"op_mode", T_UBYTE, offsetof(BMEObject, op_mode), 0, "BME68X operation mode"},
     {"sample_count", T_UINT, offsetof(BMEObject, sample_count), 0, "number of data samples"},
     {"debug_mode", T_UBYTE, offsetof(BMEObject, debug_mode), 0, "enable/disable debug_mode"},
+    {NULL} /* Sentinel */
 };
 
 #ifdef BSEC
@@ -358,19 +429,18 @@ static PyObject *bme_get_sensor_id(BMEObject *self)
 
 static PyObject *bme_set_temp_offset(BMEObject *self, PyObject *args)
 {
-    int t_offs;
-    if (!PyArg_ParseTuple(args, "i", &t_offs))
+    float t_offs;
+    if (!PyArg_ParseTuple(args, "f", &t_offs) || !isfinite(t_offs))
     {
-        PyErr_SetString(bmeError, "Invalid arguments in set_temp_offset(double t_offs)");
+        PyErr_SetString(bmeError, "Invalid arguments in set_temp_offset(float t_offs)");
         return NULL;
     }
 
     self->temp_offset = t_offs;
-    self->bme.amb_temp = 25 - self->temp_offset;
 
     if (self->debug_mode == 1)
     {
-        printf("SET TEMP OFFSET\n");
+        printf("SET TEMP OFFSET %.3f\n", self->temp_offset);
     }
 
     return Py_BuildValue("i", 0);
@@ -473,26 +543,45 @@ static PyObject *bme_get_chip_id(BMEObject *self)
 
 static PyObject *bme_close_i2c(BMEObject *self)
 {
-    return Py_BuildValue("i", close(*((uint8_t *)self->bme.intf_ptr)));
+    int rslt = 0;
+    if (self->linux_device >= 0)
+    {
+        rslt = close(self->linux_device);
+        self->linux_device = -1;
+    }
+    return Py_BuildValue("i", rslt);
 }
 
 static PyObject *bme_open_i2c(BMEObject *self, PyObject *args)
 {
-    close(*((uint8_t *)self->bme.intf_ptr));
+    if (self->linux_device >= 0)
+    {
+        close(self->linux_device);
+        self->linux_device = -1;
+    }
     self->linux_device = open(I2C_PORT_1, O_RDWR);
+    if (self->linux_device < 0)
+    {
+        PyErr_SetString(bmeError, "Failed to open I2C bus");
+        return (PyObject *)NULL;
+    }
     self->bme.intf_ptr = &(self->linux_device);
     Py_ssize_t size = PyTuple_Size(args);
-    uint8_t i2c_addr;
+    uint8_t i2c_addr = 0;
 
     if ((uint8_t)size == 1)
     {
         if (!PyArg_ParseTuple(args, "b", &i2c_addr))
         {
+            close(self->linux_device);
+            self->linux_device = -1;
             PyErr_SetString(bmeError, "Failed to parse I2C address");
             return (PyObject *)NULL;
         }
-        else if (ioctl(*((uint8_t *)self->bme.intf_ptr), I2C_SLAVE, i2c_addr) < 0)
+        else if (ioctl(self->linux_device, I2C_SLAVE, i2c_addr) < 0)
         {
+            close(self->linux_device);
+            self->linux_device = -1;
             PyErr_SetString(bmeError, "Failed to open I2C address");
             return (PyObject *)NULL;
         }
@@ -500,7 +589,8 @@ static PyObject *bme_open_i2c(BMEObject *self, PyObject *args)
     else
     {
         PyErr_SetString(bmeError, "Argument must be i2c_addr: int");
-        close(*((uint8_t *)self->bme.intf_ptr));
+        close(self->linux_device);
+        self->linux_device = -1;
         return (PyObject *)NULL;
     }
 
@@ -596,54 +686,46 @@ static PyObject *bme_set_heatr_conf(BMEObject *self, PyObject *args)
             return (PyObject *)NULL;
         }
 
-        int temp_size = PyList_Size(temp_prof_obj);
-        int dur_size = PyList_Size(dur_prof_obj);
+        Py_ssize_t temp_size = PyList_Size(temp_prof_obj);
+        Py_ssize_t dur_size = PyList_Size(dur_prof_obj);
         if (temp_size != dur_size)
         {
             PyErr_SetString(bmeError, "temp_prof and dur_prof must have the same size");
             return (PyObject *)NULL;
         }
-        if (temp_size > 10)
+        if (temp_size <= 0 || temp_size > 10)
         {
-            PyErr_SetString(bmeError, "length of heater profile must not exceed 10");
+            PyErr_SetString(bmeError, "length of heater profile must be between 1 and 10");
             return (PyObject *)NULL;
         }
 
-        uint16_t temp_prof[temp_size], dur_prof[temp_size];
         PyObject *val;
 
-        for (int i = 0; i < temp_size; i++)
+        for (Py_ssize_t i = 0; i < temp_size; i++)
         {
             val = PyList_GetItem(temp_prof_obj, i);
-            temp_prof[i] = (uint16_t)PyLong_AsLong(val);
+            long temp_v = PyLong_AsLong(val);
+            if (temp_v == -1 && PyErr_Occurred())
+            {
+                return (PyObject *)NULL;
+            }
             val = PyList_GetItem(dur_prof_obj, i);
-            dur_prof[i] = (uint16_t)PyLong_AsLong(val);
+            long dur_v = PyLong_AsLong(val);
+            if (dur_v == -1 && PyErr_Occurred())
+            {
+                return (PyObject *)NULL;
+            }
+            self->heatr_temp_prof[i] = (uint16_t)temp_v;
+            self->heatr_dur_prof[i] = (uint16_t)dur_v;
         }
-
-        for (int i = 0; i < temp_size; i++)
-        {
-            printf("%d ", temp_prof[i]);
-        }
-        printf("\n");
-        for (int i = 0; i < temp_size; i++)
-        {
-            printf("%d ", dur_prof[i]);
-        }
-        printf("\n");
 
         if (self->op_mode == BME68X_PARALLEL_MODE)
         {
-            self->rslt = pi3g_set_heater_conf_pm(enable, temp_prof, dur_prof, (uint8_t)temp_size, &(self->conf), &(self->heatr_conf), &(self->bme), self->debug_mode);
-            printf("DUR PROF AFTER PI3G\n");
-            for (uint8_t i = 0; i < self->heatr_conf.profile_len; i++)
-            {
-                printf("%d ", self->heatr_conf.heatr_dur_prof[i]);
-            }
-            printf("\n");
+            self->rslt = pi3g_set_heater_conf_pm(enable, self->heatr_temp_prof, self->heatr_dur_prof, (uint8_t)temp_size, &(self->conf), &(self->heatr_conf), &(self->bme), self->debug_mode);
         }
         else if (self->op_mode == BME68X_SEQUENTIAL_MODE)
         {
-            self->rslt = pi3g_set_heater_conf_sm(enable, temp_prof, dur_prof, (uint8_t)temp_size, &(self->heatr_conf), &(self->bme), self->debug_mode);
+            self->rslt = pi3g_set_heater_conf_sm(enable, self->heatr_temp_prof, self->heatr_dur_prof, (uint8_t)temp_size, &(self->heatr_conf), &(self->bme), self->debug_mode);
         }
         else
         {
@@ -673,11 +755,11 @@ static PyObject *bme_get_data(BMEObject *self)
         if (self->rslt == BME68X_OK && self->n_fields > 0)
         {
             self->sample_count++;
-            self->bme.amb_temp = self->data[0].temperature - self->temp_offset;
+            self->bme.amb_temp = clamp_amb_temp(self->data[0].temperature - self->temp_offset);
 
             PyObject *pydata = PyDict_New();
             DICT_SET_ITEM(pydata, "sample_nr", Py_BuildValue("i", self->sample_count));
-            DICT_SET_ITEM(pydata, "timestamp", Py_BuildValue("i", self->time_ms));
+            DICT_SET_ITEM(pydata, "timestamp", Py_BuildValue("K", (unsigned long long)self->time_ms));
             DICT_SET_ITEM(pydata, "raw_temperature", Py_BuildValue("d", self->data[0].temperature));
             DICT_SET_ITEM(pydata, "raw_pressure", Py_BuildValue("d", self->data[0].pressure / 100));
             DICT_SET_ITEM(pydata, "raw_humidity", Py_BuildValue("d", self->data[0].humidity));
@@ -729,7 +811,7 @@ static PyObject *bme_get_data(BMEObject *self)
                 PyObject *field = PyDict_New();
                 self->time_ms = pi3g_timestamp_ms();
                 DICT_SET_ITEM(field, "sample_nr", Py_BuildValue("i", self->sample_count));
-                DICT_SET_ITEM(field, "timestamp", Py_BuildValue("i", self->time_ms));
+                DICT_SET_ITEM(field, "timestamp", Py_BuildValue("K", (unsigned long long)self->time_ms));
                 DICT_SET_ITEM(field, "raw_temperature", Py_BuildValue("d", self->data[i].temperature));
                 DICT_SET_ITEM(field, "raw_pressure", Py_BuildValue("d", self->data[i].pressure / 100));
                 DICT_SET_ITEM(field, "raw_humidity", Py_BuildValue("d", self->data[i].humidity));
@@ -745,7 +827,7 @@ static PyObject *bme_get_data(BMEObject *self)
         
         if (self->n_fields > 0)
         {
-            self->bme.amb_temp = self->data[0].temperature - self->temp_offset;
+            self->bme.amb_temp = clamp_amb_temp(self->data[0].temperature - self->temp_offset);
         }
         
         return pydata;
@@ -754,93 +836,6 @@ static PyObject *bme_get_data(BMEObject *self)
 }
 
 #ifdef BSEC
-// Internal function to process data
-static PyObject *bme_bsec_process_data(BMEObject *self, bsec_bme_settings_t *sensor_settings, uint8_t i, int64_t time_stamp)
-{
-    uint8_t *n_bsec_inputs = 0;
-    bsec_input_t inputs[BSEC_MAX_PHYSICAL_SENSOR];
-
-    // Read the data into bsec_input_t[]
-    if (sensor_settings->process_data)
-    {
-        /* Pressure to be processed by BSEC */
-        if (sensor_settings->process_data & BSEC_PROCESS_PRESSURE)
-        {
-            printf("PRESSURE %f\n", self->data[i].pressure);
-            /* Place presssure sample into input struct */
-            inputs[*n_bsec_inputs].sensor_id = BSEC_INPUT_PRESSURE;
-            inputs[*n_bsec_inputs].signal = self->data[i].pressure;
-            inputs[*n_bsec_inputs].time_stamp = time_stamp;
-            (*n_bsec_inputs)++;
-        }
-        /* Temperature to be processed by BSEC */
-        if (sensor_settings->process_data & BSEC_PROCESS_TEMPERATURE)
-        {
-            printf("TEMPERATURE %f\n", self->data[i].temperature);
-            /* Place temperature sample into input struct */
-            inputs[*n_bsec_inputs].sensor_id = BSEC_INPUT_TEMPERATURE;
-#ifdef BME68X_FLOAT_POINT_COMPENSATION
-            inputs[*n_bsec_inputs].signal = self->data[i].temperature;
-#else
-            inputs[*n_bsec_inputs].signal = self->data[i].temperature / 100.0f;
-#endif
-            inputs[*n_bsec_inputs].time_stamp = time_stamp;
-            (*n_bsec_inputs)++;
-
-            /* Also add optional heatsource input which will be subtracted from the temperature reading to 
-            * compensate for device-specific self-heating (supported in BSEC IAQ solution)*/
-            inputs[*n_bsec_inputs].sensor_id = BSEC_INPUT_HEATSOURCE;
-            inputs[*n_bsec_inputs].signal = self->temp_offset;
-            inputs[*n_bsec_inputs].time_stamp = time_stamp;
-            (*n_bsec_inputs)++;
-        }
-        /* Humidity to be processed by BSEC */
-        if (sensor_settings->process_data & BSEC_PROCESS_HUMIDITY)
-        {
-            printf("HUMIDITY %f\n", self->data[i].humidity);
-            /* Place humidity sample into input struct */
-            inputs[*n_bsec_inputs].sensor_id = BSEC_INPUT_HUMIDITY;
-#ifdef BME68X_FLOAT_POINT_COMPENSATION
-            inputs[*n_bsec_inputs].signal = self->data[i].humidity;
-#else
-            inputs[*n_bsec_inputs].signal = self->data[i].humidity / 1000.0f;
-#endif
-            inputs[*n_bsec_inputs].time_stamp = time_stamp;
-            (*n_bsec_inputs)++;
-        }
-        /* Gas to be processed by BSEC */
-        if (sensor_settings->process_data & BSEC_PROCESS_GAS)
-        {
-            printf("GAS_RESISTANCE %f\n", self->data[i].gas_resistance);
-            /* Check whether gas_valid flag is set */
-            if (self->data[i].status & BME68X_GASM_VALID_MSK)
-            {
-                /* Place sample into input struct */
-                inputs[*n_bsec_inputs].sensor_id = BSEC_INPUT_GASRESISTOR;
-                inputs[*n_bsec_inputs].signal = self->data[i].gas_resistance;
-                inputs[*n_bsec_inputs].time_stamp = time_stamp;
-                (*n_bsec_inputs)++;
-            }
-        }
-        /* Profile part */
-        if (self->op_mode == BME68X_PARALLEL_MODE || self->op_mode == BME68X_SEQUENTIAL_MODE)
-        {
-            printf("PROFILE_PART %d\n", self->data[i].gas_index);
-            inputs[*n_bsec_inputs].sensor_id = BSEC_INPUT_PROFILE_PART;
-            inputs[*n_bsec_inputs].signal = self->data[i].gas_index;
-            inputs[*n_bsec_inputs].time_stamp = time_stamp;
-            (*n_bsec_inputs)++;
-        }
-    }
-    printf("NUM BSEC INPUTS %d\n", *n_bsec_inputs);
-
-    /* Output buffer set to the maximum virtual sensor outputs supported */
-    bsec_output_t bsec_outputs[BSEC_NUMBER_OUTPUTS];
-    uint8_t num_bsec_outputs = 0;
-
-    PyObject *data = PyDict_New();
-}
-
 static PyObject *bme_get_digital_nose_data(BMEObject *self)
 {
     // Create Timestamp and wait until measurement has to be triggered
@@ -869,14 +864,21 @@ static PyObject *bme_get_digital_nose_data(BMEObject *self)
 
         /* Configure sensor */
         /* Set sensor configuration */
-        self->rslt = pi3g_set_conf(sensor_settings.humidity_oversampling, sensor_settings.pressure_oversampling, sensor_settings.pressure_oversampling, BME68X_FILTER_OFF, BME68X_ODR_NONE, &(self->conf), &(self->bme), self->debug_mode);
+        self->rslt = pi3g_set_conf(sensor_settings.humidity_oversampling, sensor_settings.pressure_oversampling, sensor_settings.temperature_oversampling, BME68X_FILTER_OFF, BME68X_ODR_NONE, &(self->conf), &(self->bme), self->debug_mode);
         if (self->rslt < 0)
         {
             PyErr_SetString(bmeError, "FAILED TO SET CONFIG");
             return NULL;
         }
 
-        self->rslt = pi3g_set_heater_conf_pm(sensor_settings.run_gas, sensor_settings.heater_temperature_profile, sensor_settings.heater_duration_profile, sensor_settings.heater_profile_len, &(self->conf), &(self->heatr_conf), &(self->bme), self->debug_mode);
+        if (sensor_settings.heater_profile_len > 10)
+        {
+            PyErr_SetString(bmeError, "Heater profile length exceeds 10");
+            return NULL;
+        }
+        memcpy(self->heatr_temp_prof, sensor_settings.heater_temperature_profile, sensor_settings.heater_profile_len * sizeof(uint16_t));
+        memcpy(self->heatr_dur_prof, sensor_settings.heater_duration_profile, sensor_settings.heater_profile_len * sizeof(uint16_t));
+        self->rslt = pi3g_set_heater_conf_pm(sensor_settings.run_gas, self->heatr_temp_prof, self->heatr_dur_prof, sensor_settings.heater_profile_len, &(self->conf), &(self->heatr_conf), &(self->bme), self->debug_mode);
         if (self->rslt < 0)
         {
             PyErr_SetString(bmeError, "FAILED TO SET HEATER CONFIG");
@@ -1032,6 +1034,7 @@ static PyObject *bme_get_digital_nose_data(BMEObject *self)
                             else if (self->rslt != BSEC_OK)
                             {
                                 printf("BSEC DO STEPS ERROR %d\nAT PROFILE PART %d\n", self->rslt, self->data[i].gas_index);
+                                Py_DECREF(pydata);
                                 PyErr_SetString(bmeError, "BSEC Failed to process data");
                                 return NULL;
                             }
@@ -1147,7 +1150,7 @@ static PyObject *bme_get_bsec_data(BMEObject *self)
 
         /* Configure sensor */
         /* Set sensor configuration */
-        self->rslt = pi3g_set_conf(sensor_settings.humidity_oversampling, sensor_settings.pressure_oversampling, sensor_settings.pressure_oversampling, BME68X_FILTER_OFF, BME68X_ODR_NONE, &(self->conf), &(self->bme), self->debug_mode);
+        self->rslt = pi3g_set_conf(sensor_settings.humidity_oversampling, sensor_settings.pressure_oversampling, sensor_settings.temperature_oversampling, BME68X_FILTER_OFF, BME68X_ODR_NONE, &(self->conf), &(self->bme), self->debug_mode);
         if (self->rslt < 0)
         {
             PyErr_SetString(bmeError, "FAILED TO SET CONFIG");
@@ -1169,20 +1172,30 @@ static PyObject *bme_get_bsec_data(BMEObject *self)
             /* Must be set before writing the sensor configuration */
             self->op_mode = sensor_settings.op_mode;
             self->rslt = bme68x_set_op_mode(self->op_mode, &(self->bme));
-            if (self->rslt != BME68X_OK)
+            if (self->rslt < 0)
             {
                 perror("set_op_mode");
+                PyErr_SetString(bmeError, "Failed to set BME68X operation mode");
+                return NULL;
             }
 
             PyObject *bsec_data = PyDict_New();
-            self->del_period = bme68x_get_meas_dur(BME68X_FORCED_MODE, &(self->conf), &(self->bme)) + (self->heatr_conf.shared_heatr_dur * 1000);
+            if (bsec_data == NULL)
+            {
+                return NULL;
+            }
+            self->del_period = bme68x_get_meas_dur(BME68X_FORCED_MODE, &(self->conf), &(self->bme)) + ((uint32_t)self->heatr_conf.heatr_dur * 1000U);
             self->bme.delay_us(self->del_period, self->bme.intf_ptr);
             self->time_ms = pi3g_timestamp_ms();
 
+            self->n_fields = 0;
             self->rslt = bme68x_get_data(self->op_mode, self->data, &(self->n_fields), &(self->bme));
             if (self->rslt < 0)
             {
                 perror("bme68x_get_data");
+                Py_DECREF(bsec_data);
+                PyErr_SetString(bmeError, "Failed to read BME68X data");
+                return NULL;
             }
 
             /* Check if rslt == BME68X_OK, report or handle if otherwise */
@@ -1291,6 +1304,7 @@ static PyObject *bme_get_bsec_data(BMEObject *self)
                     if (self->rslt != BSEC_OK)
                     {
                         printf("BSEC DO STEPS ERROR %d\nAT PROFILE PART %d\n", self->rslt, self->data[i].gas_index);
+                        Py_DECREF(bsec_data);
                         PyErr_SetString(bmeError, "BSEC Failed to process data");
                         return NULL;
                     }
@@ -1298,6 +1312,7 @@ static PyObject *bme_get_bsec_data(BMEObject *self)
                     {
                         // Read processed data into python Dict pydata
                         /* Iterate through the outputs and extract the relevant ones. */
+                        uint8_t updated_amb_temp = 0;
                         self->sample_count++;
                         DICT_SET_ITEM(bsec_data, "sample_nr", Py_BuildValue("i", self->sample_count));
                         DICT_SET_ITEM(bsec_data, "timestamp", Py_BuildValue("L", time_stamp));
@@ -1329,6 +1344,8 @@ static PyObject *bme_get_bsec_data(BMEObject *self)
                                 break;
                             case BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_TEMPERATURE:
                                 DICT_SET_ITEM(bsec_data, "temperature", Py_BuildValue("d", bsec_outputs[index].signal));
+                                self->bme.amb_temp = clamp_amb_temp(bsec_outputs[index].signal);
+                                updated_amb_temp = 1;
                                 break;
                             case BSEC_OUTPUT_RAW_PRESSURE:
                                 DICT_SET_ITEM(bsec_data, "raw_pressure", Py_BuildValue("d", bsec_outputs[index].signal));
@@ -1372,15 +1389,17 @@ static PyObject *bme_get_bsec_data(BMEObject *self)
                                 continue;
                             }
                         }
+                        if (!updated_amb_temp)
+                        {
+                            self->bme.amb_temp = clamp_amb_temp(self->data[i].temperature - self->temp_offset);
+                        }
                     }
                 }
             }
-            // self->bme.amb_temp = self->data[0].temperature - self->temp_offset;
             return bsec_data;
         }
     }
     Py_RETURN_NONE;
-    return NULL;
 }
 
 static PyObject *bme_get_bsec_version(BMEObject *self)
@@ -1395,13 +1414,13 @@ static PyObject *bme_get_bsec_version(BMEObject *self)
 static PyObject *bme_get_bsec_conf(BMEObject *self)
 {
     uint8_t conf_set_id = 0;
-    uint8_t serialized_settings[BSEC_MAX_PROPERTY_BLOB_SIZE];
+    uint8_t serialized_settings[BSEC_MAX_PROPERTY_BLOB_SIZE] = {0};
     uint32_t n_serialized_settings_max = BSEC_MAX_PROPERTY_BLOB_SIZE;
-    uint8_t work_buffer[BSEC_MAX_PROPERTY_BLOB_SIZE];
-    uint32_t n_work_buffer = BSEC_MAX_PROPERTY_BLOB_SIZE;
+    uint8_t work_buf[BSEC_MAX_WORKBUFFER_SIZE] = {0};
+    uint32_t n_work_buffer = BSEC_MAX_WORKBUFFER_SIZE;
     uint32_t n_serialized_settings = 0;
 
-    self->rslt = bsec_get_configuration(conf_set_id, serialized_settings, n_serialized_settings_max, work_buffer, n_work_buffer, &n_serialized_settings);
+    self->rslt = bsec_get_configuration(conf_set_id, serialized_settings, n_serialized_settings_max, work_buf, n_work_buffer, &n_serialized_settings);
 
     if (self->rslt != BSEC_OK)
     {
@@ -1411,6 +1430,10 @@ static PyObject *bme_get_bsec_conf(BMEObject *self)
 
     // Create and populate Python List Object
     PyObject *conf_list = PyList_New(BSEC_MAX_PROPERTY_BLOB_SIZE);
+    if (conf_list == NULL)
+    {
+        return NULL;
+    }
     for (uint32_t i = 0; i < BSEC_MAX_PROPERTY_BLOB_SIZE; i++)
     {
         PyList_SetItem(conf_list, i, Py_BuildValue("i", serialized_settings[i]));
@@ -1425,37 +1448,47 @@ static PyObject *bme_set_bsec_conf(BMEObject *self, PyObject *args)
 
     if (!PyArg_ParseTuple(args, "O", &conf_list_obj))
     {
-        PyErr_SetString(bmeError, "Argument must be list of BSEC_MAX_PROPERTY_BLOB_SIZE (2277) integers");
+        PyErr_Format(bmeError, "Argument must be list of BSEC_MAX_PROPERTY_BLOB_SIZE (%d) integers", BSEC_MAX_PROPERTY_BLOB_SIZE);
         return (PyObject *)NULL;
     }
 
     if (!PyList_Check(conf_list_obj))
     {
-        PyErr_SetString(bmeError, "Argument must be list of BSEC_MAX_PROPERTY_BLOB_SIZE (2277) integers");
+        PyErr_Format(bmeError, "Argument must be list of BSEC_MAX_PROPERTY_BLOB_SIZE (%d) integers", BSEC_MAX_PROPERTY_BLOB_SIZE);
         return (PyObject *)NULL;
     }
 
-    uint32_t conf_size = PyList_Size(conf_list_obj);
+    Py_ssize_t conf_size = PyList_Size(conf_list_obj);
     if (conf_size != BSEC_MAX_PROPERTY_BLOB_SIZE)
     {
-        PyErr_SetString(bmeError, "Argument must be list of BSEC_MAX_PROPERTY_BLOB_SIZE (2277) integers");
+        PyErr_Format(bmeError, "Argument must be list of BSEC_MAX_PROPERTY_BLOB_SIZE (%d) integers", BSEC_MAX_PROPERTY_BLOB_SIZE);
         return (PyObject *)NULL;
     }
 
-    uint8_t serialized_settings[BSEC_MAX_PROPERTY_BLOB_SIZE];
+    uint8_t serialized_settings[BSEC_MAX_PROPERTY_BLOB_SIZE] = {0};
     uint32_t n_serialized_settings_max = BSEC_MAX_PROPERTY_BLOB_SIZE;
-    uint8_t work_buffer[BSEC_MAX_PROPERTY_BLOB_SIZE];
-    uint32_t n_work_buffer = BSEC_MAX_PROPERTY_BLOB_SIZE;
+    uint8_t work_buf[BSEC_MAX_WORKBUFFER_SIZE] = {0};
+    uint32_t n_work_buffer = BSEC_MAX_WORKBUFFER_SIZE;
 
     PyObject *val;
     for (uint32_t i = 0; i < BSEC_MAX_PROPERTY_BLOB_SIZE; i++)
     {
         val = PyList_GetItem(conf_list_obj, i);
-        serialized_settings[i] = (uint8_t)PyLong_AsLong(val);
+        long byte_val = PyLong_AsLong(val);
+        if (byte_val == -1 && PyErr_Occurred())
+        {
+            return (PyObject *)NULL;
+        }
+        if (byte_val < 0 || byte_val > 255)
+        {
+            PyErr_SetString(bmeError, "BSEC config values must be integers in range 0..255");
+            return (PyObject *)NULL;
+        }
+        serialized_settings[i] = (uint8_t)byte_val;
     }
 
     // Apply the configuration
-    self->rslt = bsec_set_configuration(serialized_settings, n_serialized_settings_max, work_buffer, n_work_buffer);
+    self->rslt = bsec_set_configuration(serialized_settings, n_serialized_settings_max, work_buf, n_work_buffer);
     if (self->rslt != BSEC_OK)
     {
         PyErr_SetString(bmeError, "Could not set BSEC config");
@@ -1474,11 +1507,11 @@ static PyObject *bme_get_bsec_state(BMEObject *self)
 {
     // state set id = 0 to retrieve all states
     uint8_t state_set_id = 0;
-    uint8_t serialized_state[BSEC_MAX_STATE_BLOB_SIZE];
+    uint8_t serialized_state[BSEC_MAX_STATE_BLOB_SIZE] = {0};
     uint32_t n_serialized_state_max = BSEC_MAX_STATE_BLOB_SIZE;
     uint32_t n_serialized_state = BSEC_MAX_STATE_BLOB_SIZE;
-    uint8_t work_buffer_state[BSEC_MAX_STATE_BLOB_SIZE];
-    uint32_t n_work_buffer_state = BSEC_MAX_STATE_BLOB_SIZE;
+    uint8_t work_buffer_state[BSEC_MAX_WORKBUFFER_SIZE] = {0};
+    uint32_t n_work_buffer_state = BSEC_MAX_WORKBUFFER_SIZE;
 
     // Get BSEC state and read it into serialized state
     self->rslt = bsec_get_state(state_set_id, serialized_state, n_serialized_state_max, work_buffer_state, n_work_buffer_state, &n_serialized_state);
@@ -1491,6 +1524,10 @@ static PyObject *bme_get_bsec_state(BMEObject *self)
 
     // Create and populate Python List Object
     PyObject *state_list = PyList_New(BSEC_MAX_STATE_BLOB_SIZE);
+    if (state_list == NULL)
+    {
+        return NULL;
+    }
     for (uint32_t i = 0; i < BSEC_MAX_STATE_BLOB_SIZE; i++)
     {
         PyList_SetItem(state_list, i, Py_BuildValue("i", serialized_state[i]));
@@ -1505,37 +1542,47 @@ static PyObject *bme_set_bsec_state(BMEObject *self, PyObject *args)
 
     if (!PyArg_ParseTuple(args, "O", &state_list_obj))
     {
-        PyErr_SetString(bmeError, "Argument must be list of BSEC_MAX_STATE_BLOB_SIZE (197) integers");
+        PyErr_Format(bmeError, "Argument must be list of BSEC_MAX_STATE_BLOB_SIZE (%d) integers", BSEC_MAX_STATE_BLOB_SIZE);
         return (PyObject *)NULL;
     }
 
     if (!PyList_Check(state_list_obj))
     {
-        PyErr_SetString(bmeError, "Argument must be list of BSEC_MAX_STATE_BLOB_SIZE (197) integers");
+        PyErr_Format(bmeError, "Argument must be list of BSEC_MAX_STATE_BLOB_SIZE (%d) integers", BSEC_MAX_STATE_BLOB_SIZE);
         return (PyObject *)NULL;
     }
 
-    uint32_t state_size = PyList_Size(state_list_obj);
-    if (state_size > BSEC_MAX_STATE_BLOB_SIZE)
+    Py_ssize_t state_size = PyList_Size(state_list_obj);
+    if (state_size != BSEC_MAX_STATE_BLOB_SIZE)
     {
-        PyErr_SetString(bmeError, "Argument must be list of BSEC_MAX_STATE_BLOB_SIZE (197) integers");
+        PyErr_Format(bmeError, "Argument must be list of BSEC_MAX_STATE_BLOB_SIZE (%d) integers", BSEC_MAX_STATE_BLOB_SIZE);
         return (PyObject *)NULL;
     }
 
-    uint8_t serialized_state[BSEC_MAX_STATE_BLOB_SIZE];
+    uint8_t serialized_state[BSEC_MAX_STATE_BLOB_SIZE] = {0};
     uint32_t n_serialized_state_max = BSEC_MAX_STATE_BLOB_SIZE;
-    uint8_t work_buffer[BSEC_MAX_STATE_BLOB_SIZE];
-    uint32_t n_work_buffer = BSEC_MAX_STATE_BLOB_SIZE;
+    uint8_t work_buf[BSEC_MAX_WORKBUFFER_SIZE] = {0};
+    uint32_t n_work_buffer = BSEC_MAX_WORKBUFFER_SIZE;
 
     PyObject *val;
     for (uint32_t i = 0; i < BSEC_MAX_STATE_BLOB_SIZE; i++)
     {
         val = PyList_GetItem(state_list_obj, i);
-        serialized_state[i] = (uint8_t)PyLong_AsLong(val);
+        long byte_val = PyLong_AsLong(val);
+        if (byte_val == -1 && PyErr_Occurred())
+        {
+            return (PyObject *)NULL;
+        }
+        if (byte_val < 0 || byte_val > 255)
+        {
+            PyErr_SetString(bmeError, "BSEC state values must be integers in range 0..255");
+            return (PyObject *)NULL;
+        }
+        serialized_state[i] = (uint8_t)byte_val;
     }
 
     // Apply the configuration
-    self->rslt = bsec_set_state(serialized_state, n_serialized_state_max, work_buffer, n_work_buffer);
+    self->rslt = bsec_set_state(serialized_state, n_serialized_state_max, work_buf, n_work_buffer);
 
     if (self->debug_mode == 1)
     {
@@ -1706,6 +1753,20 @@ PyInit_bme68x(void)
     m = PyModule_Create(&custommodule);
     if (m == NULL)
         return NULL;
+
+    bmeError = PyErr_NewException("bme68x.BME68XError", NULL, NULL);
+    if (bmeError == NULL)
+    {
+        Py_DECREF(m);
+        return NULL;
+    }
+    Py_INCREF(bmeError);
+    if (PyModule_AddObject(m, "BME68XError", bmeError) < 0)
+    {
+        Py_DECREF(bmeError);
+        Py_DECREF(m);
+        return NULL;
+    }
 
     Py_INCREF(&BMEType);
     if (PyModule_AddObject(m, "BME68X", (PyObject *)&BMEType) < 0)

@@ -48,16 +48,16 @@ extern "C"
 
     int64_t pi3g_timestamp_ns();
 
-    uint32_t pi3g_timestamp_us();
+    uint64_t pi3g_timestamp_us(void);
 
-    uint32_t pi3g_timestamp_ms();
+    uint64_t pi3g_timestamp_ms(void);
 
 #ifdef BSEC
     bsec_library_return_t bsec_set_sample_rate(float sample_rate);
 
     bsec_library_return_t bsec_set_sample_rate_ai(uint8_t variant_id, struct bme68x_heatr_conf bme68x_heatr_conf, uint8_t num_ai_classes);
 
-    bsec_library_return_t bsec_read_data(struct bme68x_data *data, int64_t time_stamp, bsec_input_t *inputs, uint8_t *n_bsec_inputs, int32_t bsec_process_data, uint8_t op_mode, struct bme68x_dev *bme, int8_t temp_offset);
+    bsec_library_return_t bsec_read_data(struct bme68x_data *data, int64_t time_stamp, bsec_input_t *inputs, uint8_t *n_bsec_inputs, int32_t bsec_process_data, uint8_t op_mode, struct bme68x_dev *bme, float temp_offset);
 
     bsec_library_return_t bsec_process_data(bsec_input_t *bsec_inputs, uint8_t num_bsec_inputs);
 #endif

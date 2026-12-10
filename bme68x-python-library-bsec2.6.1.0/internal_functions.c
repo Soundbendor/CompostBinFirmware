@@ -8,7 +8,6 @@ struct bme68x_data data[3];
 uint32_t del_period;
 uint32_t time_ms;
 uint8_t n_fields;
-static int8_t rslt;
 
 uint16_t
 get_max(uint16_t array[], int8_t len)
@@ -34,37 +33,47 @@ void pi3g_delay_us(uint32_t duration_us, void *intf_ptr)
 
 int8_t pi3g_read(uint8_t regAddr, uint8_t *regData, uint32_t len, void *intf_ptr)
 {
-    rslt = BME68X_OK;
-    if (write(*((uint8_t *)intf_ptr), &regAddr, 1) != 1)
+    int8_t local_rslt = BME68X_OK;
+    int fd = (intf_ptr != NULL) ? *((int *)intf_ptr) : -1;
+    if (fd < 0)
+    {
+        return -1;
+    }
+    if (write(fd, &regAddr, 1) != 1)
     {
         perror("pi3g_read register");
-        rslt = -1;
+        local_rslt = -1;
     }
-    if (read(*((uint8_t *)intf_ptr), regData, len) != len)
+    if (read(fd, regData, len) != (ssize_t)len)
     {
         perror("pi3g_read data");
-        rslt = -1;
+        local_rslt = -1;
     }
 
-    return rslt;
+    return local_rslt;
 }
 
 int8_t pi3g_write(uint8_t regAddr, const uint8_t *regData, uint32_t len, void *intf_ptr)
 {
-    rslt = BME68X_OK;
+    int8_t local_rslt = BME68X_OK;
+    int fd = (intf_ptr != NULL) ? *((int *)intf_ptr) : -1;
+    if (fd < 0)
+    {
+        return -1;
+    }
     uint8_t reg[len + 1];
     reg[0] = regAddr;
 
     for (uint32_t i = 1; i < len + 1; i++)
         reg[i] = regData[i - 1];
 
-    if (write(*((uint8_t *)intf_ptr), reg, len + 1) != len + 1)
+    if (write(fd, reg, len + 1) != (ssize_t)(len + 1))
     {
         perror("pi3g_write");
-        rslt = -1;
+        local_rslt = -1;
     }
 
-    return rslt;
+    return local_rslt;
 }
 
 int8_t pi3g_set_conf(uint8_t os_hum, uint8_t os_pres, uint8_t os_temp, uint8_t filter, uint8_t odr, struct bme68x_conf *conf, struct bme68x_dev *bme, uint8_t debug_mode)
@@ -173,14 +182,14 @@ int64_t pi3g_timestamp_ns()
     return time_ns;
 }
 
-uint32_t pi3g_timestamp_us()
+uint64_t pi3g_timestamp_us(void)
 {
-    return (uint32_t)(pi3g_timestamp_ns() / 1000);
+    return (uint64_t)(pi3g_timestamp_ns() / 1000);
 }
 
-uint32_t pi3g_timestamp_ms()
+uint64_t pi3g_timestamp_ms(void)
 {
-    return (uint32_t)(pi3g_timestamp_us() / 1000);
+    return (uint64_t)(pi3g_timestamp_ns() / 1000000);
 }
 
 #ifdef BSEC
@@ -287,7 +296,7 @@ bsec_library_return_t bsec_set_sample_rate_ai(uint8_t variant_id, struct bme68x_
     return rslt;
 }
 
-bsec_library_return_t bsec_read_data(struct bme68x_data *data, int64_t time_stamp, bsec_input_t *inputs, uint8_t *n_bsec_inputs, int32_t bsec_process_data, uint8_t op_mode, struct bme68x_dev *bme, int8_t temp_offset)
+bsec_library_return_t bsec_read_data(struct bme68x_data *data, int64_t time_stamp, bsec_input_t *inputs, uint8_t *n_bsec_inputs, int32_t bsec_process_data, uint8_t op_mode, struct bme68x_dev *bme, float temp_offset)
 {
     if (bsec_process_data)
     {
