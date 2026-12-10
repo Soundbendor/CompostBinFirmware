@@ -8,7 +8,7 @@ import logging
 import math
 from multiprocessing import Event
 import os
-from time import gmtime, monotonic, sleep, strftime, time
+from time import gmtime, sleep, strftime, time
 
 import adafruit_mlx90640
 import board
@@ -24,21 +24,10 @@ FRAME_PIXELS = FRAME_WIDTH * FRAME_HEIGHT
 MIN_VALID_TEMP_C = -40.0
 MAX_VALID_TEMP_C = 300.0
 MIN_TEMP_SPAN_C = 1e-6
-MAX_INTERPOLATED_PIXELS = 64
-DEFAULT_EMISSIVITY = 0.95
-DEFAULT_I2C_FREQUENCY = 400000
-DEFAULT_MAX_CAPTURE_ATTEMPTS = 3
-DEFAULT_FRAME_TIMEOUT_S = 3.0
-DEFAULT_POLL_INTERVAL_S = 0.01
-DEFAULT_RETRY_BACKOFF_S = 0.1
-DEFAULT_MAX_SUBPAGE_READS = 4
-
-_LOW_LEVEL_MLX_METHODS = (
-    "_I2CReadWords",
-    "_I2CWriteWord",
-    "_GetTa",
-    "_CalculateTo",
-)
+MAX_INTERPOLATED_PIXELS = 16
+I2C_FREQUENCY = 400000
+MAX_CAPTURE_ATTEMPTS = 3
+RETRY_BACKOFF_S = 0.1
 
 
 def sanitize_frame(
@@ -64,32 +53,21 @@ def sanitize_frame(
     invalid_count = int(FRAME_PIXELS - np.count_nonzero(valid))
     if invalid_count == 0:
         return grid.reshape(-1), 0
-
     if invalid_count == FRAME_PIXELS:
         return np.zeros(FRAME_PIXELS, dtype=np.float64), invalid_count
 
-    # Simultaneous 8-connected neighbor passes avoid directional bias and handle
-    # isolated factory-bad pixels as well as small transient clusters.
-    while not valid.all():
-        updates: list[tuple[int, int, float]] = []
-        for r, c in np.argwhere(~valid):
-            row = int(r)
-            col = int(c)
-            r0 = max(0, row - 1)
-            r1 = min(FRAME_HEIGHT, row + 2)
-            c0 = max(0, col - 1)
-            c1 = min(FRAME_WIDTH, col + 2)
-            neighbors = grid[r0:r1, c0:c1][valid[r0:r1, c0:c1]]
-            if neighbors.size > 0:
-                updates.append((row, col, float(np.mean(neighbors))))
-        if not updates:
-            break
-        for row, col, val in updates:
-            grid[row, col] = val
-            valid[row, col] = True
+    frame_mean = float(np.mean(grid[valid]))
+    updates: list[tuple[int, int, float]] = []
+    for r, c in np.argwhere(~valid):
+        row, col = int(r), int(c)
+        r0, r1 = max(0, row - 1), min(FRAME_HEIGHT, row + 2)
+        c0, c1 = max(0, col - 1), min(FRAME_WIDTH, col + 2)
+        neighbors = grid[r0:r1, c0:c1][valid[r0:r1, c0:c1]]
+        val = float(np.mean(neighbors)) if neighbors.size > 0 else frame_mean
+        updates.append((row, col, val))
 
-    if not valid.all():
-        grid[~valid] = 0.0
+    for row, col, val in updates:
+        grid[row, col] = val
 
     return grid.reshape(-1), invalid_count
 
@@ -99,18 +77,7 @@ class MLX90640(DriverBase):
     Construct a new instance of the camera
     """
 
-    def __init__(
-        self,
-        controllerPipe,
-        *,
-        max_capture_attempts: int = DEFAULT_MAX_CAPTURE_ATTEMPTS,
-        frame_timeout_s: float = DEFAULT_FRAME_TIMEOUT_S,
-        poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
-        retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
-        max_subpage_reads: int = DEFAULT_MAX_SUBPAGE_READS,
-        clock=monotonic,
-        sleep_fn=sleep,
-    ):
+    def __init__(self, controllerPipe):
         super().__init__("MLX90640")
         self.loopTime = 0.05
         self.controllerConnection = controllerPipe
@@ -120,13 +87,6 @@ class MLX90640(DriverBase):
         # Constant factor by which we scale the thermal image
         # In this case, take (32, 24) and scale to (800, 600)
         self.INTERPOLATE_FACTOR = 25
-        self.max_capture_attempts = max(1, int(max_capture_attempts))
-        self.frame_timeout_s = max(0.0, float(frame_timeout_s))
-        self.poll_interval_s = max(0.0, float(poll_interval_s))
-        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
-        self.max_subpage_reads = max(2, int(max_subpage_reads))
-        self._clock = clock
-        self._sleep = sleep_fn
         self.mlx = None
         self.i2c = None
         self.colormap = self._generate_cmap()
@@ -144,7 +104,7 @@ class MLX90640(DriverBase):
     def initialize(self):
         i2c = None
         try:
-            i2c = busio.I2C(board.SCL, board.SDA, frequency=DEFAULT_I2C_FREQUENCY)
+            i2c = busio.I2C(board.SCL, board.SDA, frequency=I2C_FREQUENCY)
             mlx = adafruit_mlx90640.MLX90640(i2c)
             mlx.refresh_rate = adafruit_mlx90640.RefreshRate.REFRESH_2_HZ
         except (ValueError, RuntimeError, OSError) as exc:
@@ -164,82 +124,13 @@ class MLX90640(DriverBase):
         logging.info("Successfully initialized MLX90640!")
         self._set_initialized(True)
 
-    def _supports_low_level_subpages(self) -> bool:
-        mlx_type = type(self.mlx)
-        return all(
-            callable(getattr(mlx_type, attr, None)) for attr in _LOW_LEVEL_MLX_METHODS
-        )
-
-    def _get_frame_data_with_timeout(
-        self, frame_data: list[int], deadline: float
-    ) -> int:
-        data_ready = 0
-        cnt = 0
-        status_register = [0]
-        control_register = [0]
-
-        while data_ready == 0:
-            if self._clock() >= deadline:
-                raise RuntimeError("Timed out waiting for MLX90640 data ready")
-            self.mlx._I2CReadWords(0x8000, status_register)
-            data_ready = status_register[0] & 0x0008
-            if data_ready == 0:
-                remaining = deadline - self._clock()
-                if remaining <= 0:
-                    raise RuntimeError("Timed out waiting for MLX90640 data ready")
-                if self.poll_interval_s > 0:
-                    self._sleep(min(self.poll_interval_s, remaining))
-
-        while (data_ready != 0) and (cnt < 5):
-            if self._clock() >= deadline:
-                raise RuntimeError("Timed out reading MLX90640 frame data")
-            self.mlx._I2CWriteWord(0x8000, 0x0030)
-            self.mlx._I2CReadWords(0x0400, frame_data, end=832)
-
-            self.mlx._I2CReadWords(0x8000, status_register)
-            data_ready = status_register[0] & 0x0008
-            cnt += 1
-
-        if cnt > 4:
-            raise RuntimeError("Too many retries")
-
-        self.mlx._I2CReadWords(0x800D, control_register)
-        frame_data[832] = control_register[0]
-        frame_data[833] = status_register[0] & 0x0001
-        return frame_data[833]
-
-    def _read_frame(self, frame: np.ndarray) -> None:
-        if not self._supports_low_level_subpages():
-            self.mlx.getFrame(frame)
-            return
-
-        deadline = self._clock() + self.frame_timeout_s
-        raw_frame = [0] * 834
-        seen_subpages: set[int] = set()
-        ta_shift = getattr(adafruit_mlx90640, "OPENAIR_TA_SHIFT", 8)
-
-        for _ in range(self.max_subpage_reads):
-            if len(seen_subpages) >= 2:
-                break
-            status = self._get_frame_data_with_timeout(raw_frame, deadline)
-            if status not in (0, 1):
-                raise RuntimeError(f"Frame data error: invalid subpage {status}")
-            tr = self.mlx._GetTa(raw_frame) - ta_shift
-            self.mlx._CalculateTo(raw_frame, DEFAULT_EMISSIVITY, tr, frame)
-            seen_subpages.add(status)
-
-        if seen_subpages != {0, 1}:
-            raise RuntimeError(
-                f"Incomplete MLX90640 frame: captured subpages {sorted(seen_subpages)}"
-            )
-
     def _capture_sanitized_frame(self) -> np.ndarray:
         last_error: Exception | None = None
 
-        for attempt in range(1, self.max_capture_attempts + 1):
+        for attempt in range(1, MAX_CAPTURE_ATTEMPTS + 1):
             frame = np.full(FRAME_PIXELS, np.nan, dtype=np.float64)
             try:
-                self._read_frame(frame)
+                self.mlx.getFrame(frame)
                 cleaned, invalid_count = sanitize_frame(frame)
                 if invalid_count > MAX_INTERPOLATED_PIXELS:
                     raise RuntimeError(
@@ -256,35 +147,30 @@ class MLX90640(DriverBase):
                 logging.warning(
                     "MLX90640 capture attempt %d/%d failed: %s",
                     attempt,
-                    self.max_capture_attempts,
+                    MAX_CAPTURE_ATTEMPTS,
                     exc,
                 )
-                if attempt < self.max_capture_attempts and self.retry_backoff_s > 0:
-                    self._sleep(self.retry_backoff_s * attempt)
+                if attempt < MAX_CAPTURE_ATTEMPTS and RETRY_BACKOFF_S > 0:
+                    sleep(RETRY_BACKOFF_S * attempt)
 
         raise RuntimeError(
-            f"MLX90640 capture failed after {self.max_capture_attempts} attempts: "
+            f"MLX90640 capture failed after {MAX_CAPTURE_ATTEMPTS} attempts: "
             f"{last_error}"
         )
 
-    def _save_image_atomic(self, img: Image.Image, output_path: str) -> None:
-        tmp_path = f"{output_path}.tmp"
+    def _capture_and_save(self) -> dict[str, str]:
+        frame = self._capture_sanitized_frame()
+        img = self.frame_to_image(frame, sanitize=False)
+        fname = self._formatFileName("heatmap.jpg")
         try:
-            img.save(tmp_path, format="JPEG")
-            os.replace(tmp_path, output_path)
+            img.save(fname, format="JPEG")
         except Exception:
             try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
+                if os.path.exists(fname):
+                    os.remove(fname)
             except OSError:
                 pass
             raise
-
-    def _capture_and_save(self) -> dict[str, str]:
-        frame = self._capture_sanitized_frame()
-        img = self.frame_to_image(frame)
-        fname = self._formatFileName("heatmap.jpg")
-        self._save_image_atomic(img, fname)
         return {"heatmapImage": fname}
 
     """
@@ -331,8 +217,8 @@ class MLX90640(DriverBase):
     Convert MLX raw sensor reading to image
     """
 
-    def frame_to_image(self, frame: np.ndarray) -> Image.Image:
-        cleaned, _ = sanitize_frame(frame)
+    def frame_to_image(self, frame: np.ndarray, *, sanitize: bool = True) -> Image.Image:
+        cleaned = sanitize_frame(frame)[0] if sanitize else frame
         img = Image.new("RGB", (FRAME_WIDTH, FRAME_HEIGHT))
         # experimental: min-max based on sensor reading
         self.MIN_TEMP = float(np.min(cleaned))
@@ -352,12 +238,6 @@ class MLX90640(DriverBase):
     def constrain(self, val, min_val, max_val):
         return min(max_val, max(min_val, val))
 
-    def map_value(self, x, in_min, in_max, out_min, out_max):
-        span = in_max - in_min
-        if not math.isfinite(span) or abs(span) < MIN_TEMP_SPAN_C:
-            return out_min
-        return (x - in_min) * (out_max - out_min) / span + out_min
-
     def gaussian(self, x, a, b, c, d=0):
         return a * math.exp(-((x - b) ** 2) / (2 * c**2)) + d
 
@@ -369,14 +249,11 @@ class MLX90640(DriverBase):
         values = np.asarray(frame, dtype=np.float64)
         temp_span = self.MAX_TEMP - self.MIN_TEMP
 
-        if not math.isfinite(temp_span) or temp_span < MIN_TEMP_SPAN_C:
+        if temp_span < MIN_TEMP_SPAN_C:
             color_indices = np.zeros(values.shape, dtype=int)
         else:
             # Map temperatures to 0-(COLORDEPTH - 1) range
             scaled = (values - self.MIN_TEMP) * (self.COLORDEPTH - 1) / temp_span
-            scaled = np.nan_to_num(
-                scaled, nan=0.0, posinf=self.COLORDEPTH - 1, neginf=0.0
-            )
             color_indices = np.clip(scaled, 0, self.COLORDEPTH - 1).astype(int)
 
         # Map indices to RGB tuples from self.colormap
