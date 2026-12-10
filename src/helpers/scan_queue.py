@@ -64,14 +64,6 @@ def classify_upload_failure(response_code: int, response_str: str = "") -> str:
     return "retryable"
 
 
-def _existing_transcription(data: dict[str, Any]) -> str | None:
-    try:
-        text = data["SoundController"]["data"].get("TranscribedText")
-    except (KeyError, TypeError, AttributeError):
-        return None
-    return text if isinstance(text, str) and text else None
-
-
 def missing_media_files(file_names: dict[str, Any]) -> list[str]:
     """Return any required media keys that are absent or missing on disk."""
     missing = []
@@ -198,18 +190,15 @@ class OfflineScanQueue:
     def enqueue(
         self, uid: str, file_names: dict[str, str], data: dict[str, Any]
     ) -> None:
-        transcription = _existing_transcription(data)
-
         with self._conn:
             self._conn.execute(
                 "INSERT OR IGNORE INTO scans "
                 "(uid, files_json, payload_json, transcription, dead_letter, created_at) "
-                "VALUES (?, ?, ?, ?, 0, ?)",
+                "VALUES (?, ?, ?, NULL, 0, ?)",
                 (
                     uid,
                     json.dumps(file_names),
                     json.dumps(data),
-                    transcription,
                     self._clock(),
                 ),
             )

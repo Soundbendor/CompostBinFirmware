@@ -87,18 +87,15 @@ class OfflineScanQueueTests(unittest.TestCase):
         self.assertEqual(upload["BME688"]["data"]["iaq_accuracy"], 3)
         self.assertEqual(upload["SoundController"]["data"]["TranscribedText"], "apple peel")
 
-    def test_enqueue_always_transcribes_when_empty_and_respects_existing_transcription(self):
+    def test_enqueue_always_marks_scan_needing_transcription(self):
         q = self.make_queue()
-        q.enqueue("needs-whisper", self.sample_files("needs-whisper"), self.sample_nested_data(text=""))
-        q.enqueue("pre-transcribed", self.sample_files("pre-transcribed"), self.sample_nested_data(text="banana peel"))
+        q.enqueue("empty-text", self.sample_files("empty-text"), self.sample_nested_data(text=""))
+        q.enqueue("stale-text", self.sample_files("stale-text"), self.sample_nested_data(text="banana peel"))
 
-        rec_empty = q.get("needs-whisper")
-        self.assertIsNone(rec_empty.transcription)
-        self.assertTrue(rec_empty.needs_transcription)
-
-        rec_existing = q.get("pre-transcribed")
-        self.assertEqual(rec_existing.transcription, "banana peel")
-        self.assertFalse(rec_existing.needs_transcription)
+        for uid in ("empty-text", "stale-text"):
+            rec = q.get(uid)
+            self.assertIsNone(rec.transcription)
+            self.assertTrue(rec.needs_transcription)
 
     def test_legacy_persisted_rows_with_user_trigger_still_load_cleanly(self):
         q = self.make_queue()
