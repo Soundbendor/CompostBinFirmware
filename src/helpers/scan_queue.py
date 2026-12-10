@@ -135,14 +135,6 @@ class ScanRecord:
         return {**self.payload, "transcription": self.transcription or ""}
 
 
-@dataclass
-class _RetryState:
-    attempts: int = 0
-    next_attempt_at: float = 0.0
-    auth_blocked: bool = False
-    auth_failed_key: str | None = None
-
-
 def _quarantine_file(path: str) -> None:
     """Move a corrupt file aside instead of silently wiping it."""
     if not os.path.exists(path):
@@ -194,9 +186,13 @@ class OfflineScanQueue:
         self._clock = clock
         self._jitter_fn = jitter_fn
 
-        self._backoff: dict[str, _RetryState] = {}
-        self._network_backoff_until: float = 0.0
-        self._network_failures: int = 0
+        self._attempts: int = 0
+        self._next_attempt_at: float = 0.0
+        self._auth_blocked: bool = False
+        self._auth_failed_key: str | None = None
+        self._transcription_attempts: dict[str, int] = {}
+        self._rotated_order: dict[str, int] = {}
+        self._rotation_seq: int = 0
         self._conn = self._open_db()
 
         if self.legacy_cache_path:
@@ -332,101 +328,86 @@ class OfflineScanQueue:
                 (text, uid),
             )
 
+    def _reset_backoff(self) -> None:
+        self._attempts = 0
+        self._next_attempt_at = 0.0
+        self._auth_blocked = False
+        self._auth_failed_key = None
+
+    def _rotate_to_back(self, uid: str) -> None:
+        self._rotation_seq += 1
+        self._rotated_order[uid] = self._rotation_seq
+
     def ack(self, uid: str) -> None:
         with self._conn:
             self._conn.execute("DELETE FROM scans WHERE uid = ?", (uid,))
-        self._backoff.pop(uid, None)
-        self._network_failures = 0
-        self._network_backoff_until = 0.0
+        self._rotated_order.pop(uid, None)
+        self._transcription_attempts.pop(uid, None)
+        self._reset_backoff()
 
     def mark_dead_letter(self, uid: str) -> None:
         with self._conn:
             self._conn.execute(
                 "UPDATE scans SET dead_letter = 1 WHERE uid = ?", (uid,)
             )
-        self._backoff.pop(uid, None)
+        self._rotated_order.pop(uid, None)
+        self._transcription_attempts.pop(uid, None)
 
     def schedule_retry(
         self,
         uid: str,
         *,
-        network_down: bool = False,
         max_attempts: int | None = None,
     ) -> float | None:
         """
-        Schedule exponential backoff for ``uid`` without writing to disk.
-        Returns the delay in seconds, or ``None`` if ``max_attempts`` was reached
-        and the scan was moved to dead-letter.
+        Rotate ``uid`` to the back of the queue and advance the global backoff
+        timer without writing to disk. Returns the delay in seconds, or ``None``
+        if ``max_attempts`` was reached and the scan was dead-lettered.
         """
-        state = self._backoff.setdefault(uid, _RetryState())
-        state.attempts += 1
-        state.auth_blocked = False
-        state.auth_failed_key = None
+        if max_attempts is not None:
+            tries = self._transcription_attempts.get(uid, 0) + 1
+            self._transcription_attempts[uid] = tries
+            if tries >= max_attempts:
+                self.mark_dead_letter(uid)
+                return None
 
-        if max_attempts is not None and state.attempts >= max_attempts:
-            self.mark_dead_letter(uid)
-            return None
-
-        now = self._clock()
+        self._rotate_to_back(uid)
+        self._attempts += 1
+        self._auth_blocked = False
+        self._auth_failed_key = None
         delay = self._compute_backoff(
-            state.attempts, self.retry_base_seconds, self.retry_max_seconds
+            self._attempts, self.retry_base_seconds, self.retry_max_seconds
         )
-        state.next_attempt_at = now + delay
-
-        if network_down:
-            self._network_failures += 1
-            net_delay = self._compute_backoff(
-                self._network_failures,
-                self.retry_base_seconds,
-                self.retry_max_seconds,
-            )
-            self._network_backoff_until = max(
-                self._network_backoff_until, now + net_delay
-            )
-            state.next_attempt_at = max(
-                state.next_attempt_at, self._network_backoff_until
-            )
-            return state.next_attempt_at - now
-
-        self._network_failures = 0
-        self._network_backoff_until = 0.0
+        self._next_attempt_at = self._clock() + delay
         return delay
 
     def schedule_auth_retry(self, uid: str, failed_key: str | None) -> float:
-        """Schedule slower backoff for 401/403 without writing to disk."""
-        state = self._backoff.setdefault(uid, _RetryState())
-        state.attempts += 1
-        state.auth_blocked = True
-        state.auth_failed_key = failed_key
+        """Rotate ``uid`` and apply slower global backoff for 401/403."""
+        self._rotate_to_back(uid)
+        self._attempts += 1
+        self._auth_blocked = True
+        self._auth_failed_key = failed_key
         delay = self._compute_backoff(
-            state.attempts,
+            self._attempts,
             self.auth_backoff_base_seconds,
             self.auth_backoff_max_seconds,
         )
-        state.next_attempt_at = self._clock() + delay
+        self._next_attempt_at = self._clock() + delay
         return delay
 
     def has_auth_blocked(self) -> bool:
-        return any(state.auth_blocked for state in self._backoff.values())
+        return self._auth_blocked
 
-    def unblock_if_key_changed(self, current_key: str | None) -> int:
-        """Wake any auth-blocked scans when credentials have been updated."""
-        if not current_key:
-            return 0
-        unblocked = 0
-        for uid in list(self._backoff):
-            state = self._backoff[uid]
-            if state.auth_blocked and current_key != state.auth_failed_key:
-                del self._backoff[uid]
-                unblocked += 1
-        return unblocked
-
-    def _effective_due_at(self, uid: str) -> float:
-        state = self._backoff.get(uid)
-        due = state.next_attempt_at if state is not None else 0.0
-        if state is None or not state.auth_blocked:
-            due = max(due, self._network_backoff_until)
-        return due
+    def unblock_if_key_changed(self, current_key: str | None) -> bool:
+        """Reset global auth backoff immediately when credentials have changed."""
+        if (
+            self._auth_blocked
+            and current_key
+            and current_key != self._auth_failed_key
+        ):
+            self._reset_backoff()
+            return True
+        return False
 
     def _active_rows(self) -> list[tuple[str, str, str, str | None]]:
         return self._conn.execute(
@@ -435,17 +416,14 @@ class OfflineScanQueue:
         ).fetchall()
 
     def next_due(self) -> ScanRecord | None:
-        now = self._clock()
-        best: tuple[float, tuple[str, str, str, str | None]] | None = None
-        for row in self._active_rows():
-            due_at = self._effective_due_at(row[0])
-            if due_at <= now and (best is None or due_at < best[0]):
-                best = (due_at, row)
-
-        if best is None:
+        if self._clock() < self._next_attempt_at:
             return None
-
-        uid, files_json, payload_json, transcription = best[1]
+        rows = self._active_rows()
+        if not rows:
+            return None
+        uid, files_json, payload_json, transcription = min(
+            rows, key=lambda row: self._rotated_order.get(row[0], 0)
+        )
         return ScanRecord(
             uid=uid,
             files=json.loads(files_json),
@@ -455,12 +433,9 @@ class OfflineScanQueue:
         )
 
     def seconds_until_next_due(self) -> float | None:
-        rows = self._active_rows()
-        if not rows:
+        if not self._active_rows():
             return None
-        now = self._clock()
-        earliest = min(self._effective_due_at(row[0]) for row in rows)
-        return max(0.0, earliest - now)
+        return max(0.0, self._next_attempt_at - self._clock())
 
     def pending_uids(self) -> set[str]:
         return {row[0] for row in self._active_rows()}

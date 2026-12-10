@@ -128,9 +128,9 @@ class OfflineScanQueueTests(unittest.TestCase):
 
         # Transient retries must NOT touch SQLite (total_changes stays constant).
         changes_before = q._conn.total_changes
-        q.schedule_retry("scan-1", network_down=True)
+        q.schedule_retry("scan-1")
         clock.advance(5.0)
-        q.schedule_retry("scan-1", network_down=True)
+        q.schedule_retry("scan-1")
         q.schedule_auth_retry("scan-1", failed_key="key-1")
         self.assertEqual(q._conn.total_changes, changes_before)
 
@@ -139,7 +139,7 @@ class OfflineScanQueueTests(unittest.TestCase):
         self.assertIsNone(q.get("scan-1"))
         self.assertEqual(q.pending_uids(), set())
 
-    def test_exponential_backoff_jitter_cap_and_per_item_isolation(self):
+    def test_global_exponential_backoff_jitter_cap_and_rotation(self):
         clock = FakeClock()
         q = self.make_queue(
             clock=clock,
@@ -150,34 +150,25 @@ class OfflineScanQueueTests(unittest.TestCase):
         q.enqueue("a", self.sample_files("a"), self.sample_nested_data(user_trigger=False))
         q.enqueue("b", self.sample_files("b"), self.sample_nested_data(user_trigger=False))
 
+        # Failing item "a" pauses the queue globally and rotates "a" behind "b".
         self.assertAlmostEqual(q.schedule_retry("a"), 5.5)
-        # Item b is still immediately due while item a backs off.
-        self.assertEqual(q.next_due().uid, "b")
-        q.ack("b")
         self.assertIsNone(q.next_due())
         self.assertAlmostEqual(q.seconds_until_next_due(), 5.5)
 
+        # Once global backoff expires, unrotated "b" runs ahead of failed "a".
         clock.advance(5.5)
+        self.assertEqual(q.next_due().uid, "b")
+        q.ack("b")
+
+        # Successful ack resets global backoff so "a" is immediately eligible next.
         self.assertEqual(q.next_due().uid, "a")
+        self.assertAlmostEqual(q.schedule_retry("a"), 5.5)
+        clock.advance(5.5)
         self.assertAlmostEqual(q.schedule_retry("a"), 11.0)
         clock.advance(11.0)
         self.assertAlmostEqual(q.schedule_retry("a"), 22.0)  # capped at 20 * 1.1
         clock.advance(22.0)
         self.assertAlmostEqual(q.schedule_retry("a"), 22.0)
-
-    def test_network_down_defers_all_non_auth_items_together(self):
-        clock = FakeClock()
-        q = self.make_queue(clock=clock, retry_base_seconds=5.0, retry_max_seconds=40.0)
-        q.enqueue("s1", self.sample_files("s1"), self.sample_nested_data(user_trigger=False))
-        q.enqueue("s2", self.sample_files("s2"), self.sample_nested_data(user_trigger=False))
-
-        q.schedule_retry("s1", network_down=True)
-        # Neither s1 nor s2 should hammer the dead network before the 5s window elapses.
-        self.assertIsNone(q.next_due())
-        self.assertAlmostEqual(q.seconds_until_next_due(), 5.0)
-
-        clock.advance(5.0)
-        self.assertIsNotNone(q.next_due())
 
     def test_auth_blocked_wakes_on_new_key_including_from_none(self):
         clock = FakeClock()
@@ -188,8 +179,8 @@ class OfflineScanQueueTests(unittest.TestCase):
         self.assertIsNone(q.next_due())
         self.assertAlmostEqual(q.seconds_until_next_due(), 60.0)
 
-        # Provisioning a key wakes the scan immediately.
-        self.assertEqual(q.unblock_if_key_changed("new-key"), 1)
+        # Provisioning a key wakes the queue immediately.
+        self.assertTrue(q.unblock_if_key_changed("new-key"))
         self.assertFalse(q.has_auth_blocked())
         self.assertEqual(q.next_due().uid, "s1")
 

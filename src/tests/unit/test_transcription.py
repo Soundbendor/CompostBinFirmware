@@ -370,6 +370,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
         ]
         with self.assertLogs(level="ERROR"):
             publisher.measure()
+        clock.advance(publisher.retry_base_seconds)
         publisher.measure()
         self.assertEqual(len(self.requests.uploads), 1)
         self.assertEqual(publisher.queue.pending_uids(), {"bad-audio"})

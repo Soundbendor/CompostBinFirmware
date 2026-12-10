@@ -245,7 +245,7 @@ class AsyncPublisher(DriverBase):
                     delay,
                 )
         else:
-            delay = queue.schedule_retry(record.uid, network_down=(code == -1))
+            delay = queue.schedule_retry(record.uid)
             if code != self.lastResponseCode:
                 logging.warning(
                     "Retryable upload failure for scan %s (HTTP %s); retrying in %.1fs.",
