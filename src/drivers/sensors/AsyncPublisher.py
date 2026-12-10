@@ -19,12 +19,8 @@ from drivers.DriverBase import DriverBase
 from drivers.sensors.AudioTranscriber import AudioTranscriber
 from helpers import RequestHandler
 from helpers.scan_queue import (
-    DEFAULT_AUTH_BACKOFF_BASE_SECONDS,
-    DEFAULT_AUTH_BACKOFF_MAX_SECONDS,
+    BackoffConfig,
     DEFAULT_DB_PATH,
-    DEFAULT_JITTER_RATIO,
-    DEFAULT_RETRY_BASE_SECONDS,
-    DEFAULT_RETRY_MAX_SECONDS,
     OfflineScanQueue,
     ScanRecord,
     classify_upload_failure,
@@ -48,11 +44,7 @@ class AsyncPublisher(DriverBase):
         *,
         db_path: str = DEFAULT_DB_PATH,
         queue_poll_timeout: float = DEFAULT_QUEUE_POLL_TIMEOUT_SECONDS,
-        retry_base_seconds: float = DEFAULT_RETRY_BASE_SECONDS,
-        retry_max_seconds: float = DEFAULT_RETRY_MAX_SECONDS,
-        auth_backoff_base_seconds: float = DEFAULT_AUTH_BACKOFF_BASE_SECONDS,
-        auth_backoff_max_seconds: float = DEFAULT_AUTH_BACKOFF_MAX_SECONDS,
-        jitter_ratio: float = DEFAULT_JITTER_RATIO,
+        backoff: BackoffConfig | None = None,
         max_transcription_attempts: int | None = DEFAULT_MAX_TRANSCRIPTION_ATTEMPTS,
         clock: Callable[[], float] = monotonic,
         jitter_fn: Callable[[float, float], float] = random.uniform,
@@ -67,11 +59,7 @@ class AsyncPublisher(DriverBase):
 
         self.db_path = db_path
         self.queue_poll_timeout = max(0.0, float(queue_poll_timeout))
-        self.retry_base_seconds = retry_base_seconds
-        self.retry_max_seconds = retry_max_seconds
-        self.auth_backoff_base_seconds = auth_backoff_base_seconds
-        self.auth_backoff_max_seconds = auth_backoff_max_seconds
-        self.jitter_ratio = jitter_ratio
+        self.backoff = backoff or BackoffConfig()
         self.max_transcription_attempts = max_transcription_attempts
         self._clock = clock
         self._jitter_fn = jitter_fn
@@ -82,11 +70,7 @@ class AsyncPublisher(DriverBase):
         if self.queue is None:
             self.queue = OfflineScanQueue(
                 self.db_path,
-                retry_base_seconds=self.retry_base_seconds,
-                retry_max_seconds=self.retry_max_seconds,
-                auth_backoff_base_seconds=self.auth_backoff_base_seconds,
-                auth_backoff_max_seconds=self.auth_backoff_max_seconds,
-                jitter_ratio=self.jitter_ratio,
+                backoff=self.backoff,
                 clock=self._clock,
                 jitter_fn=self._jitter_fn,
             )

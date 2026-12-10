@@ -8,11 +8,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import logging
+import math
 import os
 import random
 import sqlite3
-from time import monotonic
-from typing import Any, Callable
+from time import monotonic, time
+from typing import Any, Callable, Literal
 
 DEFAULT_DB_PATH = "../data/queue.db"
 
@@ -45,7 +46,33 @@ CREATE TABLE IF NOT EXISTS scans (
 """
 
 
-def classify_upload_failure(response_code: int, response_str: str = "") -> str:
+FailureKind = Literal["auth_blocked", "terminal", "retryable"]
+
+
+@dataclass(frozen=True)
+class BackoffConfig:
+    """Immutable backoff and jitter parameters for ``OfflineScanQueue``."""
+
+    retry_base_seconds: float = DEFAULT_RETRY_BASE_SECONDS
+    retry_max_seconds: float = DEFAULT_RETRY_MAX_SECONDS
+    auth_base_seconds: float = DEFAULT_AUTH_BACKOFF_BASE_SECONDS
+    auth_max_seconds: float = DEFAULT_AUTH_BACKOFF_MAX_SECONDS
+    jitter_ratio: float = DEFAULT_JITTER_RATIO
+
+    def __post_init__(self) -> None:
+        retry_base = max(0.0, float(self.retry_base_seconds))
+        retry_max = max(retry_base, float(self.retry_max_seconds))
+        auth_base = max(0.0, float(self.auth_base_seconds))
+        auth_max = max(auth_base, float(self.auth_max_seconds))
+        jitter = max(0.0, min(1.0, float(self.jitter_ratio)))
+        object.__setattr__(self, "retry_base_seconds", retry_base)
+        object.__setattr__(self, "retry_max_seconds", retry_max)
+        object.__setattr__(self, "auth_base_seconds", auth_base)
+        object.__setattr__(self, "auth_max_seconds", auth_max)
+        object.__setattr__(self, "jitter_ratio", jitter)
+
+
+def classify_upload_failure(response_code: int, response_str: str = "") -> FailureKind:
     """
     Classify a failed scan upload response:
       - ``"auth_blocked"``: HTTP 401/403 or missing FastAPI key.
@@ -126,22 +153,12 @@ class OfflineScanQueue:
         self,
         db_path: str = DEFAULT_DB_PATH,
         *,
-        retry_base_seconds: float = DEFAULT_RETRY_BASE_SECONDS,
-        retry_max_seconds: float = DEFAULT_RETRY_MAX_SECONDS,
-        auth_backoff_base_seconds: float = DEFAULT_AUTH_BACKOFF_BASE_SECONDS,
-        auth_backoff_max_seconds: float = DEFAULT_AUTH_BACKOFF_MAX_SECONDS,
-        jitter_ratio: float = DEFAULT_JITTER_RATIO,
+        backoff: BackoffConfig | None = None,
         clock: Callable[[], float] = monotonic,
         jitter_fn: Callable[[float, float], float] = random.uniform,
     ) -> None:
         self.db_path = db_path
-        self.retry_base_seconds = max(0.0, float(retry_base_seconds))
-        self.retry_max_seconds = max(self.retry_base_seconds, float(retry_max_seconds))
-        self.auth_backoff_base_seconds = max(0.0, float(auth_backoff_base_seconds))
-        self.auth_backoff_max_seconds = max(
-            self.auth_backoff_base_seconds, float(auth_backoff_max_seconds)
-        )
-        self.jitter_ratio = max(0.0, min(1.0, float(jitter_ratio)))
+        self.backoff = backoff or BackoffConfig()
         self._clock = clock
         self._jitter_fn = jitter_fn
 
@@ -149,49 +166,70 @@ class OfflineScanQueue:
         self._next_attempt_at: float = 0.0
         self._auth_blocked: bool = False
         self._auth_failed_key: str | None = None
-        self._transcription_attempts: dict[str, int] = {}
+        self._item_attempts: dict[str, int] = {}
         self._rotated_order: dict[str, int] = {}
         self._rotation_seq: int = 0
-        self._conn = self._open_db()
+        self._conn: sqlite3.Connection | None = self._open_db()
+
+    @property
+    def _db(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("OfflineScanQueue is closed")
+        return self._conn
+
+    def _connect_and_init(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.executescript(_SCHEMA_SQL)
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     def _open_db(self) -> sqlite3.Connection:
         db_dir = os.path.dirname(self.db_path) or "."
         os.makedirs(db_dir, exist_ok=True)
         try:
-            conn = sqlite3.connect(self.db_path)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.executescript(_SCHEMA_SQL)
-            conn.commit()
-            return conn
+            return self._connect_and_init()
         except sqlite3.DatabaseError:
-            logging.exception("SQLite queue at %s is corrupt; quarantining.", self.db_path)
+            logging.exception(
+                "SQLite queue at %s is corrupt; quarantining.", self.db_path
+            )
             _quarantine_file(self.db_path)
             for suffix in ("-wal", "-shm"):
                 _quarantine_file(f"{self.db_path}{suffix}")
-            conn = sqlite3.connect(self.db_path)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.executescript(_SCHEMA_SQL)
-            conn.commit()
-            return conn
+            return self._connect_and_init()
+
+    def __enter__(self) -> OfflineScanQueue:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
 
     def close(self) -> None:
         if self._conn is not None:
             self._conn.close()
-            self._conn = None  # type: ignore[assignment]
+            self._conn = None
 
     def _compute_backoff(self, attempts: int, base: float, maximum: float) -> float:
-        raw = min(maximum, base * (2 ** max(0, attempts - 1)))
-        low = max(0.0, 1.0 - self.jitter_ratio)
-        high = 1.0 + self.jitter_ratio
+        if base <= 0.0 or maximum <= 0.0:
+            return 0.0
+        exp = max(0, attempts - 1)
+        try:
+            raw = min(maximum, math.ldexp(base, exp))
+        except OverflowError:
+            raw = maximum
+        low = max(0.0, 1.0 - self.backoff.jitter_ratio)
+        high = 1.0 + self.backoff.jitter_ratio
         return max(0.0, raw * self._jitter_fn(low, high))
 
     def enqueue(
         self, uid: str, file_names: dict[str, str], data: dict[str, Any]
     ) -> None:
-        with self._conn:
-            self._conn.execute(
+        with self._db:
+            self._db.execute(
                 "INSERT OR IGNORE INTO scans "
                 "(uid, files_json, payload_json, transcription, dead_letter, created_at) "
                 "VALUES (?, ?, ?, NULL, 0, ?)",
@@ -199,16 +237,17 @@ class OfflineScanQueue:
                     uid,
                     json.dumps(file_names),
                     json.dumps(data),
-                    self._clock(),
+                    time(),
                 ),
             )
 
     def save_transcription(self, uid: str, text: str) -> None:
-        with self._conn:
-            self._conn.execute(
+        with self._db:
+            self._db.execute(
                 "UPDATE scans SET transcription = ? WHERE uid = ?",
                 (text, uid),
             )
+        self._item_attempts.pop(uid, None)
 
     def _reset_backoff(self) -> None:
         self._attempts = 0
@@ -220,20 +259,41 @@ class OfflineScanQueue:
         self._rotation_seq += 1
         self._rotated_order[uid] = self._rotation_seq
 
-    def ack(self, uid: str) -> None:
-        with self._conn:
-            self._conn.execute("DELETE FROM scans WHERE uid = ?", (uid,))
+    def _clear_item_state(self, uid: str) -> None:
         self._rotated_order.pop(uid, None)
-        self._transcription_attempts.pop(uid, None)
+        self._item_attempts.pop(uid, None)
+
+    def _schedule_backoff(
+        self,
+        uid: str,
+        *,
+        base: float,
+        maximum: float,
+        auth_blocked: bool,
+        failed_key: str | None = None,
+    ) -> float:
+        if self._auth_blocked != auth_blocked:
+            self._attempts = 0
+        self._rotate_to_back(uid)
+        self._attempts += 1
+        self._auth_blocked = auth_blocked
+        self._auth_failed_key = failed_key
+        delay = self._compute_backoff(self._attempts, base, maximum)
+        self._next_attempt_at = self._clock() + delay
+        return delay
+
+    def ack(self, uid: str) -> None:
+        with self._db:
+            self._db.execute("DELETE FROM scans WHERE uid = ?", (uid,))
+        self._clear_item_state(uid)
         self._reset_backoff()
 
     def mark_dead_letter(self, uid: str) -> None:
-        with self._conn:
-            self._conn.execute(
+        with self._db:
+            self._db.execute(
                 "UPDATE scans SET dead_letter = 1 WHERE uid = ?", (uid,)
             )
-        self._rotated_order.pop(uid, None)
-        self._transcription_attempts.pop(uid, None)
+        self._clear_item_state(uid)
 
     def schedule_retry(
         self,
@@ -247,35 +307,28 @@ class OfflineScanQueue:
         if ``max_attempts`` was reached and the scan was dead-lettered.
         """
         if max_attempts is not None:
-            tries = self._transcription_attempts.get(uid, 0) + 1
-            self._transcription_attempts[uid] = tries
+            tries = self._item_attempts.get(uid, 0) + 1
+            self._item_attempts[uid] = tries
             if tries >= max_attempts:
                 self.mark_dead_letter(uid)
                 return None
 
-        self._rotate_to_back(uid)
-        self._attempts += 1
-        self._auth_blocked = False
-        self._auth_failed_key = None
-        delay = self._compute_backoff(
-            self._attempts, self.retry_base_seconds, self.retry_max_seconds
+        return self._schedule_backoff(
+            uid,
+            base=self.backoff.retry_base_seconds,
+            maximum=self.backoff.retry_max_seconds,
+            auth_blocked=False,
         )
-        self._next_attempt_at = self._clock() + delay
-        return delay
 
     def schedule_auth_retry(self, uid: str, failed_key: str | None) -> float:
         """Rotate ``uid`` and apply slower global backoff for 401/403."""
-        self._rotate_to_back(uid)
-        self._attempts += 1
-        self._auth_blocked = True
-        self._auth_failed_key = failed_key
-        delay = self._compute_backoff(
-            self._attempts,
-            self.auth_backoff_base_seconds,
-            self.auth_backoff_max_seconds,
+        return self._schedule_backoff(
+            uid,
+            base=self.backoff.auth_base_seconds,
+            maximum=self.backoff.auth_max_seconds,
+            auth_blocked=True,
+            failed_key=failed_key,
         )
-        self._next_attempt_at = self._clock() + delay
-        return delay
 
     def has_auth_blocked(self) -> bool:
         return self._auth_blocked
@@ -291,45 +344,48 @@ class OfflineScanQueue:
             return True
         return False
 
-    def _active_rows(self) -> list[tuple[str, str, str, str | None]]:
-        return self._conn.execute(
-            "SELECT uid, files_json, payload_json, transcription "
-            "FROM scans WHERE dead_letter = 0 ORDER BY created_at ASC"
+    def _has_active(self) -> bool:
+        return (
+            self._db.execute(
+                "SELECT 1 FROM scans WHERE dead_letter = 0 LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+
+    def _uids_by_state(self, *, dead_letter: bool) -> set[str]:
+        rows = self._db.execute(
+            "SELECT uid FROM scans WHERE dead_letter = ?",
+            (int(dead_letter),),
         ).fetchall()
+        return {row[0] for row in rows}
 
     def next_due(self) -> ScanRecord | None:
         if self._clock() < self._next_attempt_at:
             return None
-        rows = self._active_rows()
+        rows = self._db.execute(
+            "SELECT uid FROM scans WHERE dead_letter = 0 ORDER BY rowid ASC"
+        ).fetchall()
         if not rows:
             return None
-        uid, files_json, payload_json, transcription = min(
-            rows, key=lambda row: self._rotated_order.get(row[0], 0)
+        uid = min(
+            (row[0] for row in rows),
+            key=lambda candidate: self._rotated_order.get(candidate, 0),
         )
-        return ScanRecord(
-            uid=uid,
-            files=json.loads(files_json),
-            payload=json.loads(payload_json),
-            transcription=transcription,
-            dead_letter=False,
-        )
+        return self.get(uid)
 
     def seconds_until_next_due(self) -> float | None:
-        if not self._active_rows():
+        if not self._has_active():
             return None
         return max(0.0, self._next_attempt_at - self._clock())
 
     def pending_uids(self) -> set[str]:
-        return {row[0] for row in self._active_rows()}
+        return self._uids_by_state(dead_letter=False)
 
     def dead_letter_uids(self) -> set[str]:
-        rows = self._conn.execute(
-            "SELECT uid FROM scans WHERE dead_letter = 1"
-        ).fetchall()
-        return {row[0] for row in rows}
+        return self._uids_by_state(dead_letter=True)
 
     def get(self, uid: str) -> ScanRecord | None:
-        row = self._conn.execute(
+        row = self._db.execute(
             "SELECT uid, files_json, payload_json, transcription, dead_letter "
             "FROM scans WHERE uid = ?",
             (uid,),

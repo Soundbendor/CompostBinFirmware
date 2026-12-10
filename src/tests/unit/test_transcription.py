@@ -15,6 +15,7 @@ from drivers.sensors.AsyncPublisher import AsyncPublisher
 from drivers.sensors.AudioTranscriber import AudioTranscriber
 from drivers.ThreadedDriver import ThreadedDriver
 from helpers import RequestHandler
+from helpers.scan_queue import BackoffConfig
 
 
 class FakeClock:
@@ -310,7 +311,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
             iterations += 1
             self.assertLessEqual(iterations, 3, "The worker did not retry the scan")
             if iterations == 2:
-                clock.advance(publisher.retry_base_seconds)
+                clock.advance(publisher.backoff.retry_base_seconds)
             measure()
 
         def upload_and_stop(files, data):
@@ -353,7 +354,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
         self.assertEqual(len(self.requests.uploads), 1)
 
         # Once backoff expires, upload retries without re-transcribing.
-        clock.advance(publisher.retry_base_seconds)
+        clock.advance(publisher.backoff.retry_base_seconds)
         publisher.measure()
         self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
         self.assertTrue(all(not Path(path).exists() for path in files.values()))
@@ -375,7 +376,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
         ]
         with self.assertLogs(level="ERROR"):
             publisher.measure()
-        clock.advance(publisher.retry_base_seconds)
+        clock.advance(publisher.backoff.retry_base_seconds)
         publisher.measure()
         self.assertEqual(len(self.requests.uploads), 1)
         self.assertEqual(publisher.queue.pending_uids(), {"bad-audio"})
@@ -385,8 +386,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
         publisher = self.publisher(
             clock=clock,
             jitter_fn=lambda _lo, _hi: 1.0,
-            retry_base_seconds=5.0,
-            retry_max_seconds=40.0,
+            backoff=BackoffConfig(retry_base_seconds=5.0, retry_max_seconds=40.0),
             queue_poll_timeout=0.0,
         )
         files = self.enqueue(publisher)
@@ -509,7 +509,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
         publisher = self.publisher(
             clock=clock,
             jitter_fn=lambda _lo, _hi: 1.0,
-            retry_base_seconds=5.0,
+            backoff=BackoffConfig(retry_base_seconds=5.0),
             max_transcription_attempts=3,
             queue_poll_timeout=0.0,
         )
@@ -533,8 +533,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
         publisher = self.publisher(
             clock=clock,
             jitter_fn=lambda _lo, _hi: 1.0,
-            auth_backoff_base_seconds=60.0,
-            auth_backoff_max_seconds=900.0,
+            backoff=BackoffConfig(auth_base_seconds=60.0, auth_max_seconds=900.0),
             queue_poll_timeout=0.0,
         )
         files = self.enqueue(publisher, "scan-auth")
@@ -577,7 +576,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
             queue=rec_queue,
             clock=clock,
             jitter_fn=lambda _lo, _hi: 1.0,
-            retry_base_seconds=5.0,
+            backoff=BackoffConfig(retry_base_seconds=5.0),
             queue_poll_timeout=1.0,
         )
 
