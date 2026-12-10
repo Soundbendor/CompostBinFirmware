@@ -32,6 +32,7 @@ _PLACEHOLDER_SERIALS = frozenset({"", "0000000000000000", "ERROR000000000"})
 CAMERA_LED_READY_TIMEOUT_SECONDS = 1.0
 CAMERA_LED_READY_POLL_SECONDS = 0.02
 REQUIRED_REALSENSE_KEYS = frozenset({"topologyMap", "depthImage", "colorImage"})
+REQUIRED_MLX_KEYS = frozenset({"heatmapImage"})
 
 
 def _is_valid_serial(serial: str | None) -> bool:
@@ -45,6 +46,27 @@ def _is_valid_serial(serial: str | None) -> bool:
     if set(candidate) == {"0"}:
         return False
     return True
+
+
+def _validate_capture_result(
+    result: object, required_keys: frozenset[str]
+) -> str | None:
+    """Return an error description if a capture pipe payload is invalid, else None."""
+    if not isinstance(result, dict):
+        return f"unexpected payload {result!r}"
+    if "error" in result:
+        return str(result["error"])
+    missing = sorted(key for key in required_keys if key not in result)
+    if missing:
+        return f"missing keys: {', '.join(missing)}"
+    invalid = sorted(
+        key
+        for key in required_keys
+        if not isinstance(result[key], str) or not result[key].strip()
+    )
+    if invalid:
+        return f"invalid file paths for keys: {', '.join(invalid)}"
+    return None
 
 
 class MainController:
@@ -297,25 +319,25 @@ class MainController:
         realsense_files = self.realsenseControllerConenction.recv()
         mlx_files = self.mlxControllerConenction.recv()
 
-        if (
-            not isinstance(realsense_files, dict)
-            or "error" in realsense_files
-            or not REQUIRED_REALSENSE_KEYS.issubset(realsense_files)
+        for source_name, result, required_keys in (
+            ("RealSense", realsense_files, REQUIRED_REALSENSE_KEYS),
+            ("MLX90640", mlx_files, REQUIRED_MLX_KEYS),
         ):
-            err = (
-                realsense_files.get("error")
-                if isinstance(realsense_files, dict)
-                else realsense_files
-            )
-            logging.error(
-                "Aborting scan upload because RealSense capture failed: %s", err
-            )
-            self.manager.setEvent("SoundController.STOP_RECORDING")
-            self._cleanupPartialCaptureFiles(sound_files, realsense_files, mlx_files)
-            self.manager.setEvent("LEDDriver.ERROR")
-            time.sleep(2)
-            self.manager.setEvent("LEDDriver.NONE")
-            return False
+            error = _validate_capture_result(result, required_keys)
+            if error is not None:
+                logging.error(
+                    "Aborting scan upload because %s capture failed: %s",
+                    source_name,
+                    error,
+                )
+                self.manager.setEvent("SoundController.STOP_RECORDING")
+                self._cleanupPartialCaptureFiles(
+                    sound_files, realsense_files, mlx_files
+                )
+                self.manager.setEvent("LEDDriver.ERROR")
+                time.sleep(2)
+                self.manager.setEvent("LEDDriver.NONE")
+                return False
 
         fileNames.update(sound_files)
         fileNames.update(realsense_files)

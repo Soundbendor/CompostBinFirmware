@@ -12,7 +12,7 @@ The repository has strong recent foundational work—`uv.lock`, offline `faster-
 ### Top 6 Systemic Risks
 
 1. **Guaranteed field deadlocks & broken shutdown:** `ThreadedDriver.kill()` shadows `multiprocessing.Process.kill()` in the parent process, `main.py` ignores `SIGTERM` (sent by balenaOS on stop/update), `DriverManager` never supervises `proc.is_alive()`, and unbounded `Event`/`Pipe.recv()` waits hang the bin permanently on any single peripheral glitch—or deterministically on any muted open-lid boot.
-2. **Broken sensor calibration & silent data corruption:** Boot-time NAU7802 taring wipes existing compost weight after every reboot/update; `PyNAU7802` returns silent `0`/`-1` on I2C errors producing huge phantom weights; BME688 has a hardcoded uncalibrated `-5 °C` offset and C-wrapper bugs (missing forced-mode heater wait, `238 B` vs `4096 B` BSEC `work_buffer`, and a `bme_set_bsec_state` C bounds bug); MLX90640's `-273.15 °C` factory-bad pixels collapse thermal colormaps.
+2. **Broken sensor calibration & silent data corruption:** Boot-time NAU7802 taring wipes existing compost weight after every reboot/update; `PyNAU7802` returns silent `0`/`-1` on I2C errors producing huge phantom weights; BME688 has a hardcoded uncalibrated `-5 °C` offset and C-wrapper bugs (missing forced-mode heater wait, `238 B` vs `4096 B` BSEC `work_buffer`, and a `bme_set_bsec_state` C bounds bug).
 3. **File descriptor exhaustion on upload retries:** `RequestHandler.sendAPIRequest` leaks 5 file handles per upload attempt because `open(...)` calls are not managed in a context manager.
 4. **Unauthenticated BLE attack surface & broken credential provisioning:** `APISetupService` mutates `os.environ` inside the `BluetoothDriver` child process only (so `AsyncPublisher` never sees provisioned keys), while permanent unauthenticated BLE advertising exposes raw `FASTAPI_KEY` (`ABC2`) and a destructive wipe (`BEF1`) that deletes `cachedData.dat`, `bme688_state.txt`, and `config.json`.
 5. **Risky CI/CD releases:** Pushes to `env_modernization` overwrite production `:latest` with no digest pinning in `deploy/docker-compose.yml`.
@@ -29,7 +29,7 @@ flowchart TD
     MC --> DM["DriverManager (no proc.is_alive() supervision)"]
 
     DM --> RS["RealsenseCamera (non-atomic writes, fixed depth alpha)"]
-    DM --> MLX["MLX90640 (bad pixels -273.15C, 3x reads, uncaught OSError/RuntimeError)"]
+    DM --> MLX["MLX90640 (unlocked I2C, non-radiometric JPEG)"]
     DM --> NAU["NAU7802 (4.5V LDO on 3.3V, silent 0/-1 I2C, boot tare)"]
     DM --> BME["BME688 (-5C offset, C-wrapper bugs)"]
     DM --> LID["LidSwitch (1000Hz poll, no debounce/bias, enum init bug)"]
@@ -48,16 +48,6 @@ flowchart TD
 ## 1. Sensor Accuracy, Calibration & Hardware Reliability Findings
 
 ### Critical
-
-#### 1.1 MLX90640 Thermal Camera: `-273.15 °C` Bad Pixels Collapse Colormap, 3× Redundant Reads, Uncaught Exceptions & All-Zero Crash
-- **Files:** [MLX90640.py](../../src/drivers/sensors/MLX90640.py#L58-L70), [MLX90640.py](../../src/drivers/sensors/MLX90640.py#L84-L94), [MLX90640.py](../../src/drivers/sensors/MLX90640.py#L113-L125) (boundary: `adafruit_mlx90640.py:132-167,254-257`)
-- **Root Cause:**
-  - `adafruit_mlx90640._CalculateTo()` sets factory-bad/outlier pixels (up to 4 allowed by Melexis spec) to `-273.15`. `frame_to_image()` (`L87-88`) computes `MIN_TEMP = np.min(frame)`, crushing the entire real 15–40 °C compost range into the top ~3% of the colormap.
-  - The retry loop (`L60-64`) has **no `break` on success**, unconditionally capturing 3 full frames per scan (3× I2C contention and latency).
-  - `L63` catches only `ValueError`, omitting `RuntimeError` (`"Too many retries"`, `"Frame data error"`) and `OSError` (I2C NACK/timeout), killing the worker and deadlocking `MainController.py:250,258`.
-  - If all 3 retries fail via `ValueError`, `frame` stays all-zeros (`MIN_TEMP == MAX_TEMP == 0`), producing division-by-zero → `NaN` → `astype(int)` = `-2^63` → `IndexError` at `L124`.
-  - Upstream `_GetFrameData()` loops `while dataReady == 0:` without a timeout, and `getFrame()` does not verify distinct subpages 0 and 1 (risking half-checkerboard zeros).
-- **Fix:** Interpolate `-273.15` / non-finite / out-of-range (`< -40` or `> 300 °C`) pixels from valid neighbors before normalization; add `break` on success; catch `(ValueError, RuntimeError, OSError)` with bounded retry/timeout; guard `MAX_TEMP - MIN_TEMP < 1e-6`; always reply on the pipe and clear `CAPTURE`.
 
 #### 1.2 NAU7802 Load Cell: Silent `0`/`-1` I2C Corruption, `calFactor=0` Crash, and 4.5 V LDO Dropout on 3.3 V Supply
 - **Files:** [NAU7802.py](../../src/drivers/sensors/NAU7802.py#L22-L32), [NAU7802.py](../../src/drivers/sensors/NAU7802.py#L50-L67), [NAU7802.py](../../src/drivers/sensors/NAU7802.py#L72-L97) (boundary: `PyNAU7802/nau7802.py:50-85,114-127,262-283`)
@@ -80,9 +70,9 @@ flowchart TD
 ### High
 
 #### 1.4 Shared `/dev/i2c-1` Contention Across 3 Processes + Non-Atomic BME688 Transactions
-- **Files:** [NAU7802.py](../../src/drivers/sensors/NAU7802.py#L52), [MLX90640.py](../../src/drivers/sensors/MLX90640.py#L44-L62), [BME688.py](../../src/drivers/sensors/BME688.py#L109-L185), [internal_functions.c](../../bme68x-python-library-bsec2.6.1.0/internal_functions.c#L35-L50)
-- **Root Cause:** Three separate processes hit `/dev/i2c-1` simultaneously without locking (`NAU7802` polls every 1 ms continuously; `MLX90640` performs 1664-byte chunked reads; `BME688`'s `pi3g_read` uses separate `write(reg)` + `read(len)` syscalls instead of atomic `ioctl(I2C_RDWR)`). Additionally, `MLX90640.py:44-48` passes `frequency=8000000` (ignored by Blinka on Linux, leaving `/dev/i2c-1` at 100 kHz default), sets wrong attribute `refreshRate` instead of `refresh_rate` (benign only because POR default is 2 Hz), and omits `try/except` in `initialize()`.
-- **Fix:** Serialize `/dev/i2c-1` via `fcntl.flock` on `/tmp/i2c1.lock` (or a single I2C bus broker process), pace NAU7802 polling to 40 SPS (`0.025 s`), configure `dtparam=i2c_arm_baudrate=400000` (NAU7802 ceiling) in balenaOS device config, fix `self.mlx.refresh_rate`, and convert `pi3g_read` to combined `I2C_RDWR`.
+- **Files:** [NAU7802.py](../../src/drivers/sensors/NAU7802.py#L52), [MLX90640.py](../../src/drivers/sensors/MLX90640.py#L144-L206), [BME688.py](../../src/drivers/sensors/BME688.py#L109-L185), [internal_functions.c](../../bme68x-python-library-bsec2.6.1.0/internal_functions.c#L35-L50)
+- **Root Cause:** Three separate processes hit `/dev/i2c-1` simultaneously without locking (`NAU7802` polls every 1 ms continuously; `MLX90640` performs 1664-byte chunked reads; `BME688`'s `pi3g_read` uses separate `write(reg)` + `read(len)` syscalls instead of atomic `ioctl(I2C_RDWR)`). Additionally, Blinka ignores the `frequency=` argument to `busio.I2C(...)` on Linux, leaving `/dev/i2c-1` at the 100 kHz kernel default unless configured in balenaOS.
+- **Fix:** Serialize `/dev/i2c-1` via `fcntl.flock` on `/tmp/i2c1.lock` (or a single I2C bus broker process), pace NAU7802 polling to 40 SPS (`0.025 s`), configure `dtparam=i2c_arm_baudrate=400000` (NAU7802 ceiling) in balenaOS device config, and convert `pi3g_read` to combined `I2C_RDWR`.
 
 #### 1.5 NAU7802 Boot-Tare Wipes Compost Weight, `startingWeight` Race & Image-Baked Calibration
 - **Files:** [CalibrationDetails.json](../../src/CalibrationDetails.json), [NAU7802.py](../../src/drivers/sensors/NAU7802.py#L79-L125), [MainController.py](../../src/drivers/MainController.py#L95-L100), [MainController.py](../../src/drivers/MainController.py#L161-L164), [MainController.py](../../src/drivers/MainController.py#L268-L274), [load_cell_test.py](../../src/load_cell_test.py#L30-L37)
@@ -133,7 +123,6 @@ flowchart TD
 - **Root Cause:** No wait loop or `Pipe.recv()` has a timeout, `ThreadedDriver.run()` has no `except Exception` guard, and `DriverManager` never checks `proc.is_alive()`. Guaranteed deadlocks include:
   1. **Muted open-lid boot hang:** `MainController.py:150-152` sets `SoundController.CLOSE_LID_TO_TARE` without checking `self.isMuted`, while `SoundController.py:171` ignores and **never clears** it when `isMuted` is `True`.
   2. **Silent pipe omissions:** `SoundController` after 3 failed record retries (`SoundController.py:183-200`) clears its event without writing to its pipe, hanging `MainController.py` (`recv()`) forever.
-  3. **Unclearable capture events:** Uninitialized `MLX90640` (`MLX90640.py:55-56`) never clears `CAPTURE`.
 - **Fix:** Enforce bounded deadlines on all waits and `conn.poll(timeout)` before `recv()`; monitor `proc.is_alive()` with bounded restart/backoff; always send an explicit status/error envelope on pipes (or use a correlation-ID response queue); always clear `SoundController` events even when muted.
 
 #### 2.4 File Descriptor Leak & Uncaught `FileNotFoundError` Poison-Pill Crash
@@ -228,7 +217,7 @@ flowchart TD
    - Exclude calibration files from cache clears (`_clearCache()`).
    - **NAU7802:** Remove automatic boot-tare; persist `zero_offset` + `calibration_factor` (explicitly in grams) with a ≥1 kg, ≥50-sample guided calibration tool; switch to `NAU7802_LDO_3V0`; add raw I2C error/timeout detection and trimmed-mean filtering; snapshot `weight` once per scan.
    - **BME688:** Patch `bme68xmodule.c` (`heatr_conf.heatr_dur`, `temperature_oversampling`, 4096 B `work_buffer`, exact `state_size` validation, FD/memory cleanup); measure & configure real `temp_offset`; poll within BSEC's ±187.5 ms window; checkpoint BSEC state periodically (every 6–12 h and on clean shutdown) with `fsync`.
-   - **RealSense D401 & MLX90640:** Add `get_depth_scale()`-aware depth rendering for RealSense; interpolate MLX90640 `-273.15 °C` bad pixels, add `break` on success, catch `(ValueError, RuntimeError, OSError)`, and fix `refresh_rate`.
+   - **RealSense D401:** Add `get_depth_scale()`-aware depth rendering for RealSense.
    - **Shared `/dev/i2c-1` & LidSwitch:** Add cross-process `fcntl.flock` on `/tmp/i2c1.lock`, set `dtparam=i2c_arm_baudrate=400000`, and switch `LidSwitch` to dynamic `pinctrl-rp1` discovery with hardware bias + 100 ms debounce + `wait_edge_events()`.
 
 ### Phase 3 — Durable Offline Queue, Worker Supervision & BLE Security (1 Week)

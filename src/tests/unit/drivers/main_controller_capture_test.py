@@ -183,3 +183,52 @@ def test_collect_data_aborts_cleanly_and_cleans_partial_files_on_realsense_error
     assert "LEDDriver.ERROR" in controller.manager.events_set
     assert "LEDDriver.NONE" in controller.manager.events_set
     assert controller.publisherQueue.empty()
+
+
+def test_collect_data_aborts_cleanly_and_cleans_partial_files_on_mlx_error(tmp_path):
+    module = _load_main_controller_module()
+    controller, sound_child, realsense_child, mlx_child = _build_controller(
+        module, auto_ack_camera_ready=True
+    )
+
+    voice_file = tmp_path / "voice.wav"
+    color_file = tmp_path / "color.jpg"
+    depth_file = tmp_path / "depth.jpg"
+    ply_file = tmp_path / "depth.ply"
+    for f in (voice_file, color_file, depth_file, ply_file):
+        f.write_bytes(b"synthetic")
+
+    sound_child.send({"voiceRecording": str(voice_file)})
+    realsense_child.send(
+        {
+            "topologyMap": str(ply_file),
+            "depthImage": str(depth_file),
+            "colorImage": str(color_file),
+        }
+    )
+    mlx_child.send({"error": "MLX90640 capture failed after 3 attempts: I2C NACK"})
+
+    with patch.object(module.time, "sleep"):
+        ok = controller.collectData()
+
+    assert ok is False
+    for f in (voice_file, color_file, depth_file, ply_file):
+        assert not f.exists()
+    assert not controller.soundControllerConnection.poll()
+    assert not controller.realsenseControllerConenction.poll()
+    assert not controller.mlxControllerConenction.poll()
+    assert "LEDDriver.ERROR" in controller.manager.events_set
+    assert "LEDDriver.NONE" in controller.manager.events_set
+    assert controller.publisherQueue.empty()
+
+
+def test_validate_capture_result_checks_type_error_missing_and_invalid_paths():
+    module = _load_main_controller_module()
+    required = module.REQUIRED_MLX_KEYS
+
+    assert module._validate_capture_result({"heatmapImage": "../data/h.jpg"}, required) is None
+    assert "unexpected payload" in module._validate_capture_result("bad", required)
+    assert module._validate_capture_result({"error": "I2C NACK"}, required) == "I2C NACK"
+    assert "missing keys: heatmapImage" == module._validate_capture_result({}, required)
+    assert "invalid file paths" in module._validate_capture_result({"heatmapImage": "   "}, required)
+    assert "invalid file paths" in module._validate_capture_result({"heatmapImage": None}, required)
