@@ -36,7 +36,7 @@ Do not run hardware scripts, publish an image, mutate Balena, change production 
 - `src/main.py` and `src/drivers/MainController.py` own orchestration.
 - `src/drivers/` owns process management, networking, Bluetooth, and hardware adapters.
 - `src/drivers/BalenaTagReporter.py` owns the openBalena device-tag worker; see [ADR 0002](docs/adr/0002-bme688-calibration-device-tag.md).
-- `src/helpers/__init__.py` owns current HTTP, logging, timing, and calibration helpers.
+- `src/helpers/__init__.py` owns current HTTP, logging, and calibration helpers.
 - `src/tests/unit/` contains workstation tests; other files under `src/tests/` are manual hardware scripts.
 - `deploy/`, `Dockerfile`, and `.github/workflows/` jointly define packaging and delivery.
 - `media/` contains runtime audio prompts.

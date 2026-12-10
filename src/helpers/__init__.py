@@ -5,15 +5,10 @@ import socket
 import sys
 import uuid
 from csv import excel_tab
-from time import time
 
 import httpx
 
 from drivers.DeviceKeyManager import DeviceKeyManager
-
-
-TWO_HOURS_SECONDS = 7200
-# TWO_HOURS_SECONDS = 20
 
 
 def read_cpu_serial(cpuinfo_path: str = "/proc/cpuinfo") -> str:
@@ -30,24 +25,6 @@ def read_cpu_serial(cpuinfo_path: str = "/proc/cpuinfo") -> str:
         cpuserial = "ERROR000000000"
 
     return cpuserial
-
-
-class TimeHelper:
-    def __init__(self):
-        self.lastTime = time()
-
-    """
-    Check to see if we have reached the two hour interval and should trigger the collection
-
-    :return A bool representing if our 2 hour interval is up
-    """
-
-    def twoHourInterval(self) -> bool:
-        currentTime = int(time())
-        if (currentTime % TWO_HOURS_SECONDS) == 0 and currentTime != self.lastTime:
-            self.lastTime = currentTime
-            return True
-        return False
 
 
 """

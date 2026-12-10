@@ -117,7 +117,3 @@ The following paths are not first-party firmware architecture:
 
 They are excluded from routine `rg` searches by `.rgignore`. Search them with `rg --no-ignore` only when a task explicitly concerns their provenance, build, licensing, or integration.
 
-## Known behavior/documentation mismatch
-
-The module description says scans also run every two hours, and `TimeHelper` contains interval logic, but the current `main.py` loop only dispatches callbacks. Treat periodic capture as an unresolved product requirement rather than current behavior.
-

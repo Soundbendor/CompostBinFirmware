@@ -272,7 +272,7 @@ class MainController:
     """
     Collect a sample from all of the sensors on the device
 
-    :param triggeredByLid: Whether or not our current sample was triggered by the lid opening or just the "cron job"
+    :param triggeredByLid: Whether the current sample was triggered by closing the lid
     """
 
     def collectData(self, triggeredByLid=True) -> bool:

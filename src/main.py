@@ -5,14 +5,14 @@ Will Richards, Oregon State University, 2023
 
 Detection Loop for all Binsight Devices
 
-Records data when the lid is opened and then closed and once every 2 hours
+Records data when the lid is opened and then closed
 """
 
 import os
 from time import sleep
 
 from drivers.MainController import MainController
-from helpers import Logging, TimeHelper
+from helpers import Logging
 
 
 def main():
