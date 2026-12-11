@@ -33,47 +33,68 @@ void pi3g_delay_us(uint32_t duration_us, void *intf_ptr)
 
 int8_t pi3g_read(uint8_t regAddr, uint8_t *regData, uint32_t len, void *intf_ptr)
 {
-    int8_t local_rslt = BME68X_OK;
-    int fd = (intf_ptr != NULL) ? *((int *)intf_ptr) : -1;
-    if (fd < 0)
+    const struct pi3g_i2c_ctx *ctx = (const struct pi3g_i2c_ctx *)intf_ptr;
+    if (ctx == NULL || ctx->fd < 0 || regData == NULL || len == 0 || len > UINT16_MAX)
     {
         return -1;
     }
-    if (write(fd, &regAddr, 1) != 1)
+
+    struct i2c_msg msgs[2];
+    msgs[0].addr = ctx->addr;
+    msgs[0].flags = 0;
+    msgs[0].len = 1;
+    msgs[0].buf = &regAddr;
+
+    msgs[1].addr = ctx->addr;
+    msgs[1].flags = I2C_M_RD;
+    msgs[1].len = (uint16_t)len;
+    msgs[1].buf = regData;
+
+    struct i2c_rdwr_ioctl_data rdwr;
+    rdwr.msgs = msgs;
+    rdwr.nmsgs = 2;
+
+    if (ioctl(ctx->fd, I2C_RDWR, &rdwr) < 0)
     {
-        perror("pi3g_read register");
-        local_rslt = -1;
-    }
-    if (read(fd, regData, len) != (ssize_t)len)
-    {
-        perror("pi3g_read data");
-        local_rslt = -1;
+        perror("pi3g_read I2C_RDWR");
+        return -1;
     }
 
-    return local_rslt;
+    return BME68X_OK;
 }
 
 int8_t pi3g_write(uint8_t regAddr, const uint8_t *regData, uint32_t len, void *intf_ptr)
 {
-    int8_t local_rslt = BME68X_OK;
-    int fd = (intf_ptr != NULL) ? *((int *)intf_ptr) : -1;
-    if (fd < 0)
+    const struct pi3g_i2c_ctx *ctx = (const struct pi3g_i2c_ctx *)intf_ptr;
+    if (ctx == NULL || ctx->fd < 0 || (len > 0 && regData == NULL) || len >= UINT16_MAX)
     {
         return -1;
     }
-    uint8_t reg[len + 1];
-    reg[0] = regAddr;
 
-    for (uint32_t i = 1; i < len + 1; i++)
-        reg[i] = regData[i - 1];
-
-    if (write(fd, reg, len + 1) != (ssize_t)(len + 1))
+    uint8_t buf[len + 1];
+    buf[0] = regAddr;
+    if (len > 0)
     {
-        perror("pi3g_write");
-        local_rslt = -1;
+        memcpy(&buf[1], regData, len);
     }
 
-    return local_rslt;
+    struct i2c_msg msg;
+    msg.addr = ctx->addr;
+    msg.flags = 0;
+    msg.len = (uint16_t)(len + 1);
+    msg.buf = buf;
+
+    struct i2c_rdwr_ioctl_data rdwr;
+    rdwr.msgs = &msg;
+    rdwr.nmsgs = 1;
+
+    if (ioctl(ctx->fd, I2C_RDWR, &rdwr) < 0)
+    {
+        perror("pi3g_write I2C_RDWR");
+        return -1;
+    }
+
+    return BME68X_OK;
 }
 
 int8_t pi3g_set_conf(uint8_t os_hum, uint8_t os_pres, uint8_t os_temp, uint8_t filter, uint8_t odr, struct bme68x_conf *conf, struct bme68x_dev *bme, uint8_t debug_mode)

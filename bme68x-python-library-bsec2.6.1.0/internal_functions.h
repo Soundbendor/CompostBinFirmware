@@ -14,9 +14,16 @@
 #include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <linux/i2c.h>
 #include <linux/i2c-dev.h>
 #include "BME68x-Sensor-API/bme68x.h"
 #include "BME68x-Sensor-API/bme68x_defs.h"
+
+struct pi3g_i2c_ctx
+{
+    int fd;
+    uint8_t addr;
+};
 
 #ifdef BSEC
 #include "bsec2-6-1-0_generic_release/algo/bsec_IAQ_Sel/inc/bsec_interface.h"
