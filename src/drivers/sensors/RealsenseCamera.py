@@ -58,8 +58,8 @@ DEFAULT_WARMUP_FRAMES = 22
 DEFAULT_CAPTURE_FRAMES = 6
 DEFAULT_FRAME_TIMEOUT_MS = 5000
 DEFAULT_MAX_CAPTURE_ATTEMPTS = 3
-DEFAULT_RESET_DISCONNECT_DELAY_S = 1.0
-DEFAULT_RESET_TIMEOUT_S = 5.0
+DEFAULT_RESET_DISCONNECT_DELAY_S = 2.5
+DEFAULT_RESET_TIMEOUT_S = 10.0
 DEFAULT_RESET_POLL_INTERVAL_S = 0.25
 DEFAULT_RESET_UVC_SETTLE_DELAY_S = 0.5
 DEFAULT_RETRY_BACKOFF_S = 0.5
@@ -776,9 +776,15 @@ class RealsenseCam(DriverBase):
             color_frame = color_candidate
 
             if filters:
-                # Pass the composite frameset when filters support composite frames,
-                # preserving the color stream so 2D rs.align can run AFTER filtering.
+                # Pass the composite frameset so filters preserve the color stream
+                # and 2D rs.align can run AFTER filtering. pyrealsense2 returns a
+                # generic rs.frame wrapper whose is_frameset() is True and must be
+                # cast back via as_frameset() before calling get_depth_frame().
                 processed = self._apply_filters_to_frame(frames, filters)
+                if not hasattr(processed, "get_depth_frame"):
+                    is_frameset_fn = getattr(processed, "is_frameset", None)
+                    if callable(is_frameset_fn) and is_frameset_fn() is True:
+                        processed = processed.as_frameset()
                 if hasattr(processed, "get_depth_frame"):
                     filtered_frameset = processed
                     filtered_depth_frame = processed.get_depth_frame()

@@ -317,6 +317,61 @@ def test_visual_preset_xu_error_does_not_abort_sensor_configuration():
     sensor.set_option.assert_any_call("white_balance", 4600.0)
 
 
+def test_filter_returning_generic_rs_frame_wrapper_unwraps_via_as_frameset(tmp_path):
+    frameset = _make_synthetic_frameset(16, 16, depth_raw_value=2600, bgr_pixel=(0, 255, 0))
+    profile = Mock()
+    profile.get_device.return_value.first_depth_sensor.return_value = None
+    profile.get_device.return_value.query_sensors.return_value = []
+    pipeline = Mock()
+    pipeline.start.return_value = profile
+    pipeline.try_wait_for_frames.return_value = (True, frameset)
+
+    fake_rs = _make_fake_rs([pipeline], [], height=16, width=16, z_m=0.26)
+
+    # Emulate pyrealsense2.frame returned by filter.process(composite_frame):
+    # has is_frameset()=True and as_frameset(), but NO get_depth_frame().
+    class GenericFrameWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def is_frameset(self):
+            return True
+
+        def as_frameset(self):
+            return self._inner
+
+        def as_depth_frame(self):
+            return None
+
+    orig_threshold = fake_rs.threshold_filter
+
+    class WrappingThreshold(orig_threshold):
+        def process(self, frame):
+            return GenericFrameWrapper(super().process(frame))
+
+    fake_rs.threshold_filter = WrappingThreshold
+    module = _load_realsense_module(fake_rs)
+
+    pipe = Mock()
+    cam = module.RealsenseCam(
+        controllerPipe=pipe,
+        width=16,
+        height=16,
+        data_dir=tmp_path / "data",
+        warmup_frames=0,
+        capture_frames=2,
+        max_capture_attempts=1,
+        allow_balena_extrinsics_fallback=False,
+    )
+    cam.testing = True
+    cam.data = cam.createDataDict()
+    cam.getEvent("CAPTURE").set()
+    cam.measure()
+
+    sent = pipe.send.call_args[0][0]
+    assert set(sent) == {"topologyMap", "depthImage", "colorImage"}
+
+
 def test_measure_runs_6frame_disparity_chain_before_align_and_writes_atomic_outputs(tmp_path):
     order_log: list[str] = []
     frameset = _make_synthetic_frameset(16, 16, depth_raw_value=2300, bgr_pixel=(255, 0, 0))
