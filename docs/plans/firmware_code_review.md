@@ -12,7 +12,7 @@ The repository has strong recent foundational work—`uv.lock`, offline `faster-
 ### Top 6 Systemic Risks
 
 1. **Guaranteed field deadlocks & broken shutdown:** `ThreadedDriver.kill()` shadows `multiprocessing.Process.kill()` in the parent process, `main.py` ignores `SIGTERM` (sent by balenaOS on stop/update), `DriverManager` never supervises `proc.is_alive()`, and unbounded `Event`/`Pipe.recv()` waits hang the bin permanently on any single peripheral glitch—or deterministically on any muted open-lid boot.
-2. **Broken sensor calibration & silent data corruption:** Boot-time NAU7802 taring wipes existing compost weight after every reboot/update; `PyNAU7802` returns silent `0`/`-1` on I2C errors producing huge phantom weights; BME688 has a hardcoded uncalibrated `-5 °C` offset and C-wrapper bugs (missing forced-mode heater wait, `238 B` vs `4096 B` BSEC `work_buffer`, and a `bme_set_bsec_state` C bounds bug).
+2. **Broken sensor calibration & silent data corruption:** Boot-time NAU7802 taring wipes existing compost weight after every reboot/update, and `PyNAU7802` returns silent `0`/`-1` on I2C errors producing huge phantom weights.
 3. **File descriptor exhaustion on upload retries:** `RequestHandler.sendAPIRequest` leaks 5 file handles per upload attempt because `open(...)` calls are not managed in a context manager.
 4. **Unauthenticated BLE attack surface & broken credential provisioning:** `APISetupService` mutates `os.environ` inside the `BluetoothDriver` child process only (so `AsyncPublisher` never sees provisioned keys), while permanent unauthenticated BLE advertising exposes raw `FASTAPI_KEY` (`ABC2`) and a destructive wipe (`BEF1`) that deletes `cachedData.dat`, `bme688_state.txt`, and `config.json`.
 5. **Risky CI/CD releases:** Pushes to `env_modernization` overwrite production `:latest` with no digest pinning in `deploy/docker-compose.yml`.
@@ -31,7 +31,7 @@ flowchart TD
     DM --> RS["RealsenseCamera (non-atomic writes, fixed depth alpha)"]
     DM --> MLX["MLX90640 (unlocked I2C, non-radiometric JPEG)"]
     DM --> NAU["NAU7802 (4.5V LDO on 3.3V, silent 0/-1 I2C, boot tare)"]
-    DM --> BME["BME688 (-5C offset, C-wrapper bugs)"]
+    DM --> BME["BME688 (unlocked I2C)"]
     DM --> LID["LidSwitch (1000Hz poll, no debounce/bias, enum init bug)"]
     DM --> LED["LEDDriver (5x SPI bursts)"]
     DM --> SND["SoundController / Mic / Speaker (unbounded amixer loop, PyAudio crash)"]
@@ -57,14 +57,6 @@ flowchart TD
   - `if self.nau is None` (`L73`) fails to guard a failed `begin()` (`L51` already constructed `self.nau`), so a disconnected chip loops forever emitting bogus weights. Default `calibration_factor = 0` (`L22,65`) causes `ZeroDivisionError`.
 - **Fix:** Use `NAU7802_LDO_3V0` (for 3.3 V DVDD) and match gain (`GAIN_64`/`GAIN_128`) to the load cell's mV/V rating; validate `calFactor != 0` and all register-write return codes; guard `measure()` on `self.initialized`; replace `PyNAU7802.getWeight()` with explicit `OSError`/timeout-checked raw reads, post-calibration settling discard, and median/trimmed-mean outlier rejection.
 
-#### 1.3 BME688 + BSEC C-Wrapper: Hardcoded `-5 °C` Offset, Missing Heater Wait, Undersized `work_buffer` & C-Extension Bounds/Pointer Bugs
-- **Files:** [BME688.py](../../src/drivers/sensors/BME688.py#L100-L126), [BME688.py](../../src/drivers/sensors/BME688.py#L498-L504), [BME688.py](../../src/drivers/sensors/BME688.py#L570-L597), [bme68xmodule.c](../../bme68x-python-library-bsec2.6.1.0/bme68xmodule.c#L72), [bme68xmodule.c](../../bme68x-python-library-bsec2.6.1.0/bme68xmodule.c#L1150-L1245), [bme68xmodule.c](../../bme68x-python-library-bsec2.6.1.0/bme68xmodule.c#L1400-L1538)
-- **Root Cause:**
-  - **Uncalibrated `-5 °C` temperature offset (`bme68xmodule.c:72`):** `BME688.py` never calls `set_temp_offset()`, silently inheriting the C-wrapper's hardcoded `temp_offset = 5` °C subtraction (which also biases heat-compensated RH upward by ~10–15%).
-  - **Missing forced-mode heater wait & oversampling bug (`bme68xmodule.c:1150,1178`):** `bme_get_bsec_data()` calculates forced-mode delay with `shared_heatr_dur` (`0` in forced mode) instead of `heatr_conf.heatr_dur` (100–320 ms), reading before gas heating completes; `L1150` also passes `pressure_oversampling` twice instead of `temperature_oversampling`.
-  - **Undersized `work_buffer`, C `bme_set_bsec_state` bounds bug & dangling pointers (`bme68xmodule.c:121-125,1400,1447,1480,1519-1538`):** `bsec_interface.h` requires `BSEC_MAX_WORKBUFFER_SIZE` (**4096 B**), but `bme68xmodule.c` passes only `238 B` (`BSEC_MAX_STATE_BLOB_SIZE`) to `bsec_get_state`/`bsec_set_state` and `2277 B` (`BSEC_MAX_PROPERTY_BLOB_SIZE`) to `get/set_configuration`. In C, `bme_set_bsec_state` also only checks `state_size > 238` (mitigated in `BME688._applyState()` by Python length validation, but a direct C call with `< 238` elements dereferences `NULL` from `PyList_GetItem` and segfaults), and `bme68x_new` (`L121-125`) stores dangling stack-local array pointers in `self->heatr_conf`.
-- **Fix:** Patch `bme68xmodule.c` (`heatr_conf.heatr_dur`, `temperature_oversampling`, 4096 B `work_buffer`, exact `state_size != BSEC_MAX_STATE_BLOB_SIZE` check, heap/member heater profiles, FD cleanup). Measure real Pi 5 enclosure self-heating to configure `temp_offset`. Add `fsync` to `_saveState()` and checkpoint BSEC state periodically (every 6–12 h once `iaq_accuracy >= 2`) and on clean shutdown, not only after the initial 24 h burn-in.
-
 ---
 
 ### High
@@ -83,11 +75,6 @@ flowchart TD
   - `CalibrationDetails.json` (`42.1825`) is baked into `/firmware/src/` (fleet-wide constant, wiped on OTA); `calibrate()` uses only a 100 g reference mass with 8 samples and prints without saving; `load_cell_test.py:37` labels the same gram factor as `"kg"`.
 - **Fix:** Store per-device `{calibration_factor, zero_offset, unit, calibrated_at_utc, calibration_mass_g}` atomically in `/firmware/data/calibration/nau7802.json`. Remove automatic boot-tare (tare only on explicit empty-bin command). Snapshot `current_weight` once per scan after stability verification (`stddev < threshold`) and derive `total_weight`, `weight_delta`, and next `startingWeight` from that single snapshot.
 
-#### 1.6 BME688: BSEC 3 s Timing Violation, Dropped Per-Scan Calibration Metadata & Cache-Clear State Erasure
-- **Files:** [BME688.py](../../src/drivers/sensors/BME688.py#L82-L84), [BME688.py](../../src/drivers/sensors/BME688.py#L459-L487), [helpers/\_\_init\_\_.py](../../src/helpers/__init__.py#L277-L282), [NetworkDriver.py](../../src/drivers/NetworkDriver.py#L365-L378)
-- **Root Cause:** BSEC 2.x LP mode allows `±6.25%` (`~187.5 ms`) jitter around its 3.0 s `next_call`, but `BME688.py` sleeps `1 s` (`setLoopTime(1)` and `calibration_wakeup.wait(1)`, up to 33% overshoot), degrading/resetting IAQ calibration. Although fleet-level calibration state is now published via openBalena device tags, `RequestHandler` still omits `iaq_accuracy`, `calibrated`, `stabilization_status`, and `run_in_status` from scan payloads, making warm-up placeholders (`iaq=25/50`, `co2=500`) or dead-sensor `0.0`s indistinguishable from valid readings in stored scans. `DebugService._clearCache()` deletes every unprotected file in `../data/`, destroying `bme688_state.txt` and forcing a fresh 24 h burn-in.
-- **Fix:** Sleep dynamically until `next_call` (or `loopTime = 0.1`); isolate calibration files under `/firmware/data/calibration/` (or `PROTECTED_DATA_FILES`) excluded from cache clears; additively extend the upload schema (coordinated with the server per [scan-upload.md](../protocols/scan-upload.md)) to include `iaq_accuracy` and sensor health flags.
-
 #### 1.7 LidSwitch: Enum Comparison Bug, Missing Pull-Bias/Debounce, 1000 Hz Polling & Initial-State Race
 - **Files:** [LidSwitch.py](../../src/drivers/sensors/LidSwitch.py#L29-L78), [MainController.py](../../src/drivers/MainController.py#L148)
 - **Root Cause:** `gpiod.line.Value` is a non-int `Enum` (`0 == GPIOValue.INACTIVE` is `False`), missing the first edge transition; `initialize()` sets `initialized = 1` before sampling the pin (so `MainController.py:148` can read stale `Lid_State == 0` while the lid is open). `LineSettings` sets no `bias` and no `debounce_period`, polling at 1000 Hz (`DriverBase.loopTime = 0.001`). Hardcoding `"/dev/gpiochip0"` fails on older Pi 5 kernels where RP1 GPIO is `/dev/gpiochip4`.
@@ -104,7 +91,7 @@ flowchart TD
 | **Medium** | **MLX90640 non-radiometric JPEG-only output & `OPENAIR_TA_SHIFT = 8` enclosed-lid bias** | [MLX90640.py](../../src/drivers/sensors/MLX90640.py#L66-L94), [MLX90640.py](../../src/drivers/sensors/MLX90640.py#L172-L179) | Use a fixed physical temperature scale (or record `min_temp`/`max_temp`/`ta_c` metadata), validate enclosed `Ta` shift, and accept shared scan timestamp from `MainController`. |
 | **Medium** | **LEDDriver 5× redundant SPI writes/frame (`auto_write=True` + `.show()`), hardcoded `16`, `LEDMode` 1-tuple commas** | [LEDDriver.py](../../src/drivers/sensors/LEDDriver.py#L22-L27), [LEDDriver.py](../../src/drivers/sensors/LEDDriver.py#L61-L145) | Set `auto_write=False`, transmit only on dirty state, use `self.pixel_count`, remove trailing commas from `LEDMode`, and call `pixels.deinit()` in `kill()`. |
 | **Medium** | **Standalone HIL/calibration scripts crash on startup** (`DriverManager.py:66` assumes `BME688` exists; `ledTest.py:22`, `realsenseTestLeds.py:27`, `soundTest.py:18`, `bluetoothTest.py:23` have stale constructor signatures) | [DriverManager.py](../../src/drivers/DriverManager.py#L66), [calibrateNAU.py](../../src/tests/calibrateNAU.py#L15), [ledTest.py](../../src/tests/ledTest.py#L22), [soundTest.py](../../src/tests/soundTest.py#L18), [bluetoothTest.py](../../src/tests/bluetoothTest.py#L23) | Guard `self.data.get("BME688")` in `DriverManager`, update HIL script constructors, and add a CI smoke check verifying script imports/signatures. |
-| **Medium** | **Missing `kill()` resource cleanup** (`SMBus`, `gpiod` request, BME688 I2C FD + `malloc` leak in `bme68xmodule.c:59-62`, SPI `deinit`) | [NAU7802.py](../../src/drivers/sensors/NAU7802.py), [LidSwitch.py](../../src/drivers/sensors/LidSwitch.py), [BME688.py](../../src/drivers/sensors/BME688.py#L519-L537), [LEDDriver.py](../../src/drivers/sensors/LEDDriver.py#L166-L169) | Implement deterministic `kill()` cleanup in every driver and close native handles cleanly. |
+| **Medium** | **Missing `kill()` resource cleanup** (`SMBus`, `gpiod` request, SPI `deinit`) | [NAU7802.py](../../src/drivers/sensors/NAU7802.py), [LidSwitch.py](../../src/drivers/sensors/LidSwitch.py), [LEDDriver.py](../../src/drivers/sensors/LEDDriver.py#L166-L169) | Implement deterministic `kill()` cleanup in every driver and close native handles cleanly. |
 | **Low** | **SK6812 SPI `bit0=0b10000000` (156 ns) sits at 150 ns min timing edge**; dead code (`_exportRGBD` with swapped `r,g,b`) | [LEDDriver.py](../../src/drivers/sensors/LEDDriver.py#L63), [RealsenseCamera.py](../../src/drivers/sensors/RealsenseCamera.py#L406-L421) | Validate `bit0=0b11000000` (312.5 ns) at explicit `6400000` Hz; prune dead code. |
 
 ---
@@ -216,7 +203,6 @@ flowchart TD
 1. **Per-device persistent calibration store (`/firmware/data/calibration/`):**
    - Exclude calibration files from cache clears (`_clearCache()`).
    - **NAU7802:** Remove automatic boot-tare; persist `zero_offset` + `calibration_factor` (explicitly in grams) with a ≥1 kg, ≥50-sample guided calibration tool; switch to `NAU7802_LDO_3V0`; add raw I2C error/timeout detection and trimmed-mean filtering; snapshot `weight` once per scan.
-   - **BME688:** Patch `bme68xmodule.c` (`heatr_conf.heatr_dur`, `temperature_oversampling`, 4096 B `work_buffer`, exact `state_size` validation, FD/memory cleanup); measure & configure real `temp_offset`; poll within BSEC's ±187.5 ms window; checkpoint BSEC state periodically (every 6–12 h and on clean shutdown) with `fsync`.
    - **RealSense D401:** Add `get_depth_scale()`-aware depth rendering for RealSense.
    - **Shared `/dev/i2c-1` & LidSwitch:** Add cross-process `fcntl.flock` on `/tmp/i2c1.lock`, set `dtparam=i2c_arm_baudrate=400000`, and switch `LidSwitch` to dynamic `pinctrl-rp1` discovery with hardware bias + 100 ms debounce + `wait_edge_events()`.
 
