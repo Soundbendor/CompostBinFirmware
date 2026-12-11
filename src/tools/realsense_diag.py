@@ -230,19 +230,33 @@ def run_diagnostic(args: argparse.Namespace) -> int:
 
     try:
         with _camera_leds_white(enabled=not args.no_led):
-            cam._ensure_pipeline_objects()
-            profile = cam._start_pipeline()
-            cam._configure_sensor_options(profile)
-            try:
-                (
-                    _filtered_frameset,
-                    _filtered_depth_frame,
-                    _color_frame,
-                    vertices_hw3,
-                    color_rgb,
-                ) = cam._capture_filtered_frameset()
-            finally:
-                cam._stop_pipeline_safely()
+            last_exc: Exception | None = None
+            vertices_hw3 = None
+            color_rgb = None
+            for attempt in range(1, 3):
+                try:
+                    cam._ensure_pipeline_objects()
+                    profile = cam._start_pipeline()
+                    (
+                        _filtered_frameset,
+                        _filtered_depth_frame,
+                        _color_frame,
+                        vertices_hw3,
+                        color_rgb,
+                    ) = cam._capture_filtered_frameset(profile=profile)
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    logging.warning("Diagnostic capture attempt %d/2 failed: %s", attempt, exc)
+                finally:
+                    cam._stop_pipeline_safely()
+
+                if attempt == 1:
+                    cam._hardware_reset_and_wait()
+                    cam._discard_pipeline_objects()
+
+            if vertices_hw3 is None or color_rgb is None:
+                raise RuntimeError(f"Diagnostic capture failed: {last_exc}")
     finally:
         cam.kill()
         parent_conn.close()

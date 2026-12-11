@@ -734,16 +734,26 @@ class RealsenseCam(DriverBase):
     def _wait_for_frames(self):
         return self.realsense_pipeline.try_wait_for_frames(self.frame_timeout_ms)
 
-    def _capture_filtered_frameset(self) -> tuple[Any, Any, Any, np.ndarray, np.ndarray]:
+    def _capture_filtered_frameset(
+        self, profile: Any = None
+    ) -> tuple[Any, Any, Any, np.ndarray, np.ndarray]:
         """
-        Flush warmup frames, accumulate ``capture_frames`` consecutive framesets
-        through a fresh disparity-domain filter chain before alignment, and
-        return (filtered_frameset, filtered_depth_frame, color_frame, vertices_hw3, color_rgb_hw3).
+        Flush warmup frames, configure D401/D405 UVC XU options after the first
+        frame arrives (so the ASIC is awake and does not stall on get_xu), then
+        accumulate ``capture_frames`` consecutive framesets through a fresh
+        disparity-domain filter chain before alignment.
         """
-        for _ in range(self.warmup_frames):
+        configured = False
+        for warmup_idx in range(self.warmup_frames):
             ok, _ = self._wait_for_frames()
             if not ok:
                 raise RuntimeError("Timed out waiting for RealSense warmup frame")
+            if warmup_idx == 0 and profile is not None:
+                self._configure_sensor_options(profile)
+                configured = True
+
+        if not configured and profile is not None:
+            self._configure_sensor_options(profile)
 
         filters = self._build_post_processing_filters()
         last_frameset = None
@@ -945,6 +955,15 @@ class RealsenseCam(DriverBase):
             try:
                 self._ensure_pipeline_objects()
                 profile = self._start_pipeline()
+                # Wait for one frame when streaming on hardware so D401/D405 UVC XU
+                # controls (visual_preset / AE ROI) do not race sensor spin-up.
+                if self.warmup_frames > 0:
+                    try:
+                        res = self._wait_for_frames()
+                        if isinstance(res, tuple) and len(res) == 2 and not res[0]:
+                            raise RuntimeError("Timed out waiting for initial RealSense frame")
+                    except TypeError:
+                        pass
                 self._configure_sensor_options(profile)
                 self._stop_pipeline_safely()
                 logging.info(
@@ -978,7 +997,6 @@ class RealsenseCam(DriverBase):
             try:
                 self._ensure_pipeline_objects()
                 profile = self._start_pipeline()
-                self._configure_sensor_options(profile)
 
                 (
                     filtered_frameset,
@@ -986,7 +1004,7 @@ class RealsenseCam(DriverBase):
                     _color_frame,
                     vertices_hw3,
                     color_rgb,
-                ) = self._capture_filtered_frameset()
+                ) = self._capture_filtered_frameset(profile=profile)
 
                 file_names = self._export_capture_files(
                     filtered_frameset,
@@ -1034,14 +1052,13 @@ class RealsenseCam(DriverBase):
         try:
             self._ensure_pipeline_objects()
             profile = self._start_pipeline()
-            self._configure_sensor_options(profile)
             (
                 _filtered_frameset,
                 _filtered_depth_frame,
                 _color_frame,
                 vertices_hw3,
                 _color_rgb,
-            ) = self._capture_filtered_frameset()
+            ) = self._capture_filtered_frameset(profile=profile)
         finally:
             self._stop_pipeline_safely()
 
