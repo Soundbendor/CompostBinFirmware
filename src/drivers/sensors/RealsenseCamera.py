@@ -478,7 +478,25 @@ class RealsenseCam(DriverBase):
             except Exception:
                 pass
 
-        self._set_sensor_option(sensor, visual_preset_opt, preset_value)
+        # Skip redundant UVC XU preset reloads (writing visual_preset while streaming
+        # can fail with transient get_xu EAGAIN on D401).
+        get_opt_fn = getattr(sensor, "get_option", None)
+        if callable(get_opt_fn):
+            try:
+                current_val = float(get_opt_fn(visual_preset_opt))
+                if abs(current_val - preset_value) < 1e-6:
+                    return
+            except Exception:
+                pass
+
+        try:
+            self._set_sensor_option(sensor, visual_preset_opt, preset_value)
+        except Exception as exc:
+            logging.warning(
+                "Unable to set RealSense visual_preset=%.1f (continuing with active preset): %s",
+                preset_value,
+                exc,
+            )
 
     def _configure_ae_roi(self, depth_sensor) -> None:
         as_roi_fn = getattr(depth_sensor, "as_roi_sensor", None)

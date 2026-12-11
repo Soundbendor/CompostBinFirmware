@@ -278,6 +278,45 @@ def test_initialize_sets_high_accuracy_preset_depth_scale_wb_and_central_ae_roi(
     assert roi.max_y == 480 - round(480 * 0.225) - 1
 
 
+def test_visual_preset_xu_error_does_not_abort_sensor_configuration():
+    sensor = Mock()
+    sensor.supports.return_value = True
+    sensor.get_depth_scale.return_value = 0.0001
+    sensor.get_option.return_value = 0.0
+    sensor.get_option_range.return_value = SimpleNamespace(min=0.0, max=6500.0, step=1.0)
+    sensor.get_option_value_description.return_value = "Other"
+
+    def _set_opt(opt, val):
+        if opt == "visual_preset":
+            raise RuntimeError("get_xu(ctrl=1) failed! Last Error: Resource temporarily unavailable")
+
+    sensor.set_option.side_effect = _set_opt
+
+    device = Mock()
+    device.first_depth_sensor.return_value = sensor
+    device.query_sensors.return_value = [sensor]
+    profile = Mock()
+    profile.get_device.return_value = device
+
+    pipeline = Mock()
+    pipeline.start.return_value = profile
+    fake_rs = _make_fake_rs([pipeline], [])
+    module = _load_realsense_module(fake_rs)
+
+    cam = module.RealsenseCam(
+        controllerPipe=Mock(),
+        health_reporter_factory=lambda: None,
+        backup_reporter_factory=lambda: None,
+        allow_balena_extrinsics_fallback=False,
+    )
+    cam.data = cam.createDataDict()
+    cam.initialize()
+
+    assert cam.initialized is True
+    sensor.set_option.assert_any_call("enable_auto_white_balance", 0.0)
+    sensor.set_option.assert_any_call("white_balance", 4600.0)
+
+
 def test_measure_runs_6frame_disparity_chain_before_align_and_writes_atomic_outputs(tmp_path):
     order_log: list[str] = []
     frameset = _make_synthetic_frameset(16, 16, depth_raw_value=2300, bgr_pixel=(255, 0, 0))
