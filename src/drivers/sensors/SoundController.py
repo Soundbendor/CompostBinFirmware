@@ -19,17 +19,18 @@ class SoundController(DriverBase):
     """
     Create a new SoundController device to manage our microphone and speaker
 
-    :param soundControllerConnection: This is a reference to a multiproccessing.Pipe to send our transcription back to the main thread
-    :param record_duration: The lenght of time the microphone should be recording for
+    :param soundControllerQueue: A multiprocessing.Queue used to return captured in-memory audio to the main process
+    :param muted: Whether spoken prompts are initially muted
+    :param record_duration: Fallback recording duration in seconds if live VAD is unavailable
     """
 
-    def __init__(self, soundControllerConnection, muted, record_duration=4):
+    def __init__(self, soundControllerQueue, muted=False, record_duration=4):
         super().__init__("SoundController")
 
         # Create our new mic and speaker instances
         self.microphone = Microphone(record_duration)
         self.speaker = Speaker()
-        self.soundControllerConnection = soundControllerConnection
+        self.soundControllerQueue = soundControllerQueue
         self.alsaSoundCardNum = 0
         self.isMuted = muted
 
@@ -189,7 +190,8 @@ class SoundController(DriverBase):
             if not self.isMuted:
                 self.playClip("../media/itemRequest.wav")
 
-            # Check if we actually saved the audio to the file or not if not we want to ask the user for another transcription
+            # Retry microphone capture on stream/device errors; empty arrays represent
+            # valid silent captures and do not re-prompt the user.
             gotRecording = False
             retries = 0
 
@@ -198,22 +200,30 @@ class SoundController(DriverBase):
                 if not self.isMuted:
                     self.playClip("../media/startRecording.wav")
 
-                # Record the microphone and return the file name that it was saved at
                 self.unmuteMic()
-                fileName = self.microphone.record()
+                audio = self.microphone.record()
                 self.muteMic()
 
-                # If the file was saved succsessfully send it and move on but if not TELL the user that we are re-recording
-                if len(fileName) != 0:
+                if audio is not None:
                     gotRecording = True
-                    self.soundControllerConnection.send({"voiceRecording": fileName})
+                    self.soundControllerQueue.put(
+                        {
+                            "audio": audio,
+                            "sample_rate": self.microphone.sampling_rate,
+                        }
+                    )
                 else:
                     if not self.isMuted:
                         self.playClip("../media/itemRequest.wav")
                     retries += 1
 
             if not gotRecording:
-                self.soundControllerConnection.send({"voiceRecording": ""})
+                self.soundControllerQueue.put(
+                    {
+                        "audio": None,
+                        "sample_rate": self.microphone.sampling_rate,
+                    }
+                )
 
             self.events["RECORD"][0].clear()
 

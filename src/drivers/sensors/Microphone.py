@@ -9,9 +9,8 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
-import wave
-from time import gmtime, strftime, time
 
+import numpy as np
 import pyaudio
 
 from helpers.audio_dsp import TARGET_SAMPLE_RATE, decode_pcm16_bytes
@@ -202,16 +201,6 @@ class Microphone:
         self.initialized = True
         logging.info("Microphone initialized (device_index=%d, channels=%d)!", self.device_index, self.channels)
 
-    def writeWave(self, data, outputFile, channels: int | None = None):
-        """Write recorded PCM frames out to a .wav file."""
-        if self.pAudio:
-            ch = self.channels if channels is None else channels
-            with wave.open(outputFile, "wb") as wf:
-                wf.setnchannels(ch)
-                wf.setsampwidth(self.pAudio.get_sample_size(self.format))
-                wf.setframerate(self.sampling_rate)
-                wf.writeframes(b"".join(data))
-
     def _open_input_stream(self):
         """Open PyAudio input stream in mono, falling back to stereo if the DAC requires it."""
         candidate_channels = [self.channels]
@@ -245,14 +234,14 @@ class Microphone:
         self.initialized = False
         return None, self.channels
 
-    def _record(self, outputFile):
+    def _record(self) -> np.ndarray | None:
         if self.pAudio is None:
             logging.warning("Microphone PyAudio handle is not initialized.")
-            return ""
+            return None
 
         stream, active_channels = self._open_input_stream()
         if stream is None:
-            return ""
+            return None
         self.stream = stream
 
         frames = []
@@ -287,13 +276,6 @@ class Microphone:
             finally:
                 stream.close()
 
-        fileName = outputFile.split(".")
-        currentTime = time()
-        outputPath = strftime(
-            f"../data/{fileName[0]}_%Y-%m-%d--%H-%M-%S.{fileName[1]}",
-            gmtime(currentTime),
-        )
-        self.writeWave(frames, outputPath, channels=active_channels)
         recorded_s = (len(frames) * self.frames_per_buffer) / float(self.sampling_rate)
         logging.info(
             "STOPPED RECORDING (%.2fs, reason=%s, channels=%d)",
@@ -301,14 +283,21 @@ class Microphone:
             stop_reason,
             active_channels,
         )
-        return outputPath
+        if self.live_vad is not None and not self.live_vad.speech_detected:
+            return np.zeros(0, dtype=np.float32)
 
-    def record(self):
-        """Record a clip from the microphone."""
+        return decode_pcm16_bytes(b"".join(frames), channels=active_channels)
+
+    def record(self) -> np.ndarray | None:
+        """Record a clip from the microphone strictly in memory.
+
+        Returns a mono ``float32`` waveform (empty on silent live-VAD timeout),
+        or ``None`` when the microphone could not be opened.
+        """
         if self.initialized:
-            return self._record("downsampledAudio.wav")
+            return self._record()
         logging.warning("Microphone not initialized!")
-        return ""
+        return None
 
     def kill(self):
         """Terminate PyAudio cleanly."""

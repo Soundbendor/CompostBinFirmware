@@ -18,13 +18,13 @@ main.py
     │   ├── BME688 process
     │   ├── MLX90640 process ──pipe──┐
     │   ├── Realsense process ──pipe┤
-    │   ├── SoundController process ─┤
-    │   ├── AsyncPublisher process ←─queue
+    │   ├── SoundController process ──queue──┘
+    │   ├── AsyncPublisher process ←─queues (pretranscribe + publish)
     │   └── BluetoothDriver process
     └── callback loop
 ```
 
-`DriverManager` wraps each driver in a `multiprocessing.Process`. Sensor values use `multiprocessing.Value`; events use `multiprocessing.Event`; generated filenames return through pipes; complete scan packets enter a queue consumed by `AsyncPublisher`.
+`DriverManager` wraps each driver in a `multiprocessing.Process`. Sensor values use `multiprocessing.Value`; events use `multiprocessing.Event`; generated visual/spatial filenames return through pipes; in-memory speech audio returns from `SoundController` through a `multiprocessing.Queue` (avoiding kernel pipe buffer deadlocks and zeroing disk writes); complete scan packets enter a queue consumed by `AsyncPublisher`.
 
 The names `ThreadedDriver` and `proccessList` are historical: these workers are processes, not threads.
 
@@ -46,13 +46,13 @@ The names `ThreadedDriver` and `proccessList` are historical: these workers are 
 ## Scan flow
 
 1. A lid-close event reaches the controller.
-2. Audio recording and the two camera capture events start.
-3. The controller waits for all capture events to clear and receives three filename dictionaries through pipes.
-4. Immediately after capture validation, the controller dispatches a best-effort pre-transcription hint on `pretranscribeQueue` so local ASR overlaps the 6-second load-cell debounce, then snapshots shared data and queues the full packet on `publisherQueue` with the same UUID.
-5. `AsyncPublisher` (running at `nice +10`) persists the scan record into `../data/queue.db` via `OfflineScanQueue`, applies any pre-transcribed result or transcribes once (caching the result), and sends the multipart request.
-6. On the API's success response, `OfflineScanQueue` commits removal before local media files are deleted. Retryable and auth-blocked failures remain queued with in-memory exponential backoff; terminal 4xx/missing-file failures are dead-lettered without deleting media.
+2. In-memory audio recording (`SoundController` + live Silero VAD) and the two camera capture events start concurrently.
+3. The controller waits for all capture events to clear, receives the in-memory mono `float32` waveform from `soundControllerQueue`, and receives the four visual/spatial filenames through pipes.
+4. Immediately after camera validation, if non-empty speech audio was captured, the controller dispatches `(uid, audio, sample_rate)` on `pretranscribeQueue` so local ASR overlaps the 6-second load-cell debounce (silent captures skip ASR completely). The controller then snapshots shared sensor data and queues the 4-file packet on `publisherQueue` with the same UUID.
+5. `AsyncPublisher` (running at `nice +10`) sweeps any persisted legacy speech `.wav` files on startup, persists the 4-file scan record and transcription text into `../data/queue.db` via `OfflineScanQueue`, retries transient ASR errors strictly in memory (degrading gracefully to `""` on exhaustion or restart), and uploads only the four visual/spatial files plus JSON metadata (including `transcription`).
+6. On the API's success response, `OfflineScanQueue` commits removal before local visual/spatial media files are deleted. Retryable and auth-blocked failures remain queued with in-memory exponential backoff; terminal 4xx/missing-file failures are dead-lettered without deleting media.
 
-The exact external contract is documented in [the scan upload protocol](protocols/scan-upload.md).
+The exact external contract is documented in [the scan upload protocol](protocols/scan-upload.md) and [ADR 0004](adr/0004-remove-speech-audio-upload.md).
 
 ## BME688 calibration tags
 

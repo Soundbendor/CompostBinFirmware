@@ -33,15 +33,16 @@ DEFAULT_PRETRANSCRIBE_POLL_SECONDS = 0.1
 DEFAULT_PRETRANSCRIBE_CACHE_SIZE = 8
 DEFAULT_MAX_TRANSCRIPTION_ATTEMPTS = 5
 DEFAULT_WORKER_NICE = 10
+LEGACY_AUDIO_PREFIXES = ("downsampledAudio_", "voiceRecording_")
 
 
 class AsyncPublisher(DriverBase):
     """
     Create a new instance of the async publisher.
 
-    :param dataQueue: A queue of tuples of (uid, fileNameDict, dataPacketDict, failedOnce)
-    :param pretranscribeQueue: Optional queue of (uid, voiceRecordingPath) hints dispatched
-        before load-cell settling so ASR overlaps the 6-second debounce window.
+    :param dataQueue: A queue of tuples of (uid, fileNameDict, dataPacketDict, audioPayload)
+    :param pretranscribeQueue: Optional queue of (uid, audioWaveform, sampleRate) hints dispatched
+        before load-cell settling so ASR overlaps the 6-second debounce window without touching disk.
     """
 
     def __init__(
@@ -66,6 +67,8 @@ class AsyncPublisher(DriverBase):
         self.dataQueue = dataQueue
         self.pretranscribeQueue = pretranscribeQueue
         self._pretranscribed: OrderedDict[str, str] = OrderedDict()
+        self._pending_audio: OrderedDict[str, tuple[object, int]] = OrderedDict()
+        self._transcription_attempts: dict[str, int] = {}
 
         self.db_path = db_path
         self.queue_poll_timeout = max(0.0, float(queue_poll_timeout))
@@ -99,10 +102,45 @@ class AsyncPublisher(DriverBase):
             )
         return self.queue
 
+    def _cleanup_legacy_audio_files(self) -> int:
+        """Delete any persisted legacy speech WAV files left in the data directory."""
+        data_dir = os.path.dirname(self.db_path) or "."
+        if not os.path.isdir(data_dir):
+            return 0
+        removed = 0
+        try:
+            entries = os.listdir(data_dir)
+        except OSError as exc:
+            logging.warning("Unable to scan %s for legacy speech audio: %s", data_dir, exc)
+            return 0
+        for name in entries:
+            if not name.lower().endswith(".wav") or not name.startswith(
+                LEGACY_AUDIO_PREFIXES
+            ):
+                continue
+            path = os.path.join(data_dir, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                os.remove(path)
+                removed += 1
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logging.warning("Unable to delete legacy speech audio %s: %s", path, exc)
+        if removed:
+            logging.info(
+                "Removed %d persisted legacy speech audio file(s) from %s.",
+                removed,
+                data_dir,
+            )
+        return removed
+
     def initialize(self):
-        """Initialize the offline queue and local transcription model."""
+        """Initialize the offline queue, purge legacy speech WAVs, and load ASR."""
         self._lower_worker_priority()
         self._ensure_queue()
+        self._cleanup_legacy_audio_files()
         try:
             self._initialize_transcriber()
         except Exception:
@@ -110,6 +148,9 @@ class AsyncPublisher(DriverBase):
             logging.exception("Unable to initialize the transcription model")
 
     def kill(self):
+        self._pending_audio.clear()
+        self._pretranscribed.clear()
+        self._transcription_attempts.clear()
         if self.queue is not None:
             self.queue.close()
             self.queue = None
@@ -125,35 +166,66 @@ class AsyncPublisher(DriverBase):
         while len(self._pretranscribed) > DEFAULT_PRETRANSCRIBE_CACHE_SIZE:
             self._pretranscribed.popitem(last=False)
 
+    def _store_pending_audio(self, uid: str, audio: object, sample_rate: int) -> None:
+        self._pending_audio[uid] = (audio, int(sample_rate))
+        self._pending_audio.move_to_end(uid)
+        while len(self._pending_audio) > DEFAULT_PRETRANSCRIBE_CACHE_SIZE:
+            evicted_uid, _ = self._pending_audio.popitem(last=False)
+            self._transcription_attempts.pop(evicted_uid, None)
+
     def _drain_pretranscribe_queue(self) -> None:
         if self.pretranscribeQueue is None:
             return
         while True:
             try:
-                uid, voice_path = self.pretranscribeQueue.get_nowait()
+                uid, audio, sample_rate = self.pretranscribeQueue.get_nowait()
             except Empty:
                 break
-            if not uid or not voice_path or uid in self._pretranscribed:
+            if not uid or uid in self._pretranscribed:
+                continue
+            if audio is None or getattr(audio, "size", 0) == 0:
+                self._cache_pretranscribed(uid, "")
                 continue
             try:
                 self._initialize_transcriber()
-                text = self.transcriber.transcribe(voice_path)
+                text = self.transcriber.transcribe(audio, sample_rate=int(sample_rate))
             except Exception:
-                # Best-effort prefetch; normal durable queue transcription handles retries.
+                # Best-effort prefetch; retain audio in RAM for bounded queue retries.
                 logging.warning(
                     "Pre-transcription failed for scan %s; will retry after enqueue.",
                     uid,
                     exc_info=True,
                 )
+                self._store_pending_audio(uid, audio, int(sample_rate))
                 continue
+            self._pending_audio.pop(uid, None)
+            self._transcription_attempts.pop(uid, None)
             self._cache_pretranscribed(uid, text)
 
     def _enqueue_item(self, queue: OfflineScanQueue, item) -> None:
-        uid, file_names, data, _failed_once = item
-        queue.enqueue(uid, file_names, data)
+        uid, file_names, data, audio_payload = item
+        clean_files = {
+            k: v for k, v in file_names.items() if k != "voiceRecording"
+        }
         cached = self._pretranscribed.pop(uid, None)
         if cached is not None:
-            queue.save_transcription(uid, cached)
+            self._pending_audio.pop(uid, None)
+            self._transcription_attempts.pop(uid, None)
+            queue.enqueue(uid, clean_files, data, transcription=cached)
+            return
+
+        if uid in self._pending_audio:
+            queue.enqueue(uid, clean_files, data, transcription=None)
+            return
+
+        if isinstance(audio_payload, tuple) and len(audio_payload) == 2:
+            waveform, sample_rate = audio_payload
+            if waveform is not None and getattr(waveform, "size", 0) > 0:
+                self._store_pending_audio(uid, waveform, int(sample_rate))
+                queue.enqueue(uid, clean_files, data, transcription=None)
+                return
+
+        queue.enqueue(uid, clean_files, data, transcription="")
 
     def _drain_queue(self, queue: OfflineScanQueue) -> None:
         while True:
@@ -187,6 +259,18 @@ class AsyncPublisher(DriverBase):
         if not record.needs_transcription:
             return True
 
+        pending = self._pending_audio.get(record.uid)
+        if pending is None:
+            logging.warning(
+                "No in-memory speech audio available for scan %s; uploading with empty transcription.",
+                record.uid,
+            )
+            queue.save_transcription(record.uid, "")
+            record.transcription = ""
+            return True
+
+        audio, sample_rate = pending
+
         try:
             self._initialize_transcriber()
         except Exception:
@@ -199,36 +283,57 @@ class AsyncPublisher(DriverBase):
             return False
 
         try:
-            text = self.transcriber.transcribe(record.files["voiceRecording"])
-        except FileNotFoundError:
-            logging.error(
-                "Dead-lettering scan %s without deleting remaining media: missing voice recording.",
-                record.uid,
-            )
-            queue.mark_dead_letter(record.uid)
-            return False
+            text = self.transcriber.transcribe(audio, sample_rate=sample_rate)
         except Exception:
-            delay = queue.schedule_retry(
-                record.uid, max_attempts=self.max_transcription_attempts
+            tries = self._transcription_attempts.get(record.uid, 0) + 1
+            self._transcription_attempts[record.uid] = tries
+            if (
+                self.max_transcription_attempts is not None
+                and tries >= self.max_transcription_attempts
+            ):
+                logging.exception(
+                    "Transcription failed %d times for scan %s; discarding in-memory audio and uploading with empty transcription.",
+                    tries,
+                    record.uid,
+                )
+                self._pending_audio.pop(record.uid, None)
+                self._transcription_attempts.pop(record.uid, None)
+                queue.save_transcription(record.uid, "")
+                record.transcription = ""
+                return True
+
+            delay = queue.schedule_retry(record.uid)
+            logging.exception(
+                "Transcription failed for scan %s; retrying in %.1fs",
+                record.uid,
+                delay or 0.0,
             )
-            if delay is None:
-                logging.exception(
-                    "Dead-lettering scan %s after repeated transcription failures.",
-                    record.uid,
-                )
-            else:
-                logging.exception(
-                    "Transcription failed for scan %s; retrying in %.1fs",
-                    record.uid,
-                    delay,
-                )
             return False
 
+        self._pending_audio.pop(record.uid, None)
+        self._transcription_attempts.pop(record.uid, None)
         queue.save_transcription(record.uid, text)
         record.transcription = text
         return True
 
     def _process_record(self, queue: OfflineScanQueue, record: ScanRecord) -> None:
+        legacy_voice = record.files.pop("voiceRecording", None)
+        if isinstance(legacy_voice, str) and legacy_voice:
+            try:
+                os.remove(legacy_voice)
+                logging.info(
+                    "Removed legacy speech audio file for scan %s without uploading.",
+                    record.uid,
+                )
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logging.warning(
+                    "Unable to remove legacy speech audio file for scan %s: %s",
+                    record.uid,
+                    exc,
+                )
+
         missing = missing_media_files(record.files)
         if missing:
             logging.error(
@@ -236,6 +341,8 @@ class AsyncPublisher(DriverBase):
                 record.uid,
                 ", ".join(missing),
             )
+            self._pending_audio.pop(record.uid, None)
+            self._transcription_attempts.pop(record.uid, None)
             queue.mark_dead_letter(record.uid)
             return
 
@@ -256,6 +363,8 @@ class AsyncPublisher(DriverBase):
 
         if ok:
             queue.ack(record.uid)
+            self._pending_audio.pop(record.uid, None)
+            self._transcription_attempts.pop(record.uid, None)
             for path in record.files.values():
                 try:
                     os.remove(path)

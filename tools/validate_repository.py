@@ -35,7 +35,6 @@ SCAN_FIELDS = {
     "depthImage",
     "heatmapImage",
     "topologyMap",
-    "voiceRecording",
     "total_weight",
     "weight_delta",
     "temperature",
@@ -55,7 +54,6 @@ SCAN_STRING_FIELDS = {
     "depthImage",
     "heatmapImage",
     "topologyMap",
-    "voiceRecording",
     "transcription",
     "deviceID",
 }

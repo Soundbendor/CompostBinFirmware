@@ -235,7 +235,6 @@ class ScanPayloadBalenaUuidTests(unittest.TestCase):
             "depthImage": str(directory / "depthImage_2026-01-02--03-04-05.jpg"),
             "heatmapImage": str(directory / "heatmap_2026-01-02--03-04-05.jpg"),
             "topologyMap": str(directory / "depth_2026-01-02--03-04-05.ply"),
-            "voiceRecording": str(directory / "downsampledAudio_2026-01-02--03-04-05.wav"),
         }
         for path in file_names.values():
             Path(path).write_bytes(b"synthetic")
@@ -315,6 +314,7 @@ class ScanPayloadBalenaUuidTests(unittest.TestCase):
 
         self.assertEqual(payload["balena_uuid"], "0123456789abcdef0123456789abcdef")
         self.assertNotIn("userTrigger", payload)
+        self.assertNotIn("voiceRecording", payload)
         self.assertEqual(set(payload.keys()), set(fixture.keys()))
         self.assertEqual(payload, fixture)
 

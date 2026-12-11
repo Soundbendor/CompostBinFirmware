@@ -22,7 +22,6 @@ REQUIRED_FILE_KEYS = (
     "depthImage",
     "heatmapImage",
     "topologyMap",
-    "voiceRecording",
 )
 
 DEFAULT_RETRY_BASE_SECONDS = 5.0
@@ -226,17 +225,23 @@ class OfflineScanQueue:
         return max(0.0, raw * self._jitter_fn(low, high))
 
     def enqueue(
-        self, uid: str, file_names: dict[str, str], data: dict[str, Any]
+        self,
+        uid: str,
+        file_names: dict[str, str],
+        data: dict[str, Any],
+        *,
+        transcription: str | None = None,
     ) -> None:
         with self._db:
             self._db.execute(
                 "INSERT OR IGNORE INTO scans "
                 "(uid, files_json, payload_json, transcription, dead_letter, created_at) "
-                "VALUES (?, ?, ?, NULL, 0, ?)",
+                "VALUES (?, ?, ?, ?, 0, ?)",
                 (
                     uid,
                     json.dumps(file_names),
                     json.dumps(data),
+                    transcription,
                     time(),
                 ),
             )

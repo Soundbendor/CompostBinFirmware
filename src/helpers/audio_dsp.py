@@ -1,13 +1,10 @@
-"""Pure-NumPy 16-bit PCM WAV decoding and speech DSP preprocessing for offline ASR.
+"""Pure-NumPy 16-bit PCM decoding and in-memory speech DSP preprocessing for offline ASR.
 
-All transforms operate strictly in memory so raw ``voiceRecording`` WAV files
-persisted for ``POST /api/scan`` are never mutated on disk.
+Recorded speech audio stays strictly in memory and is never persisted to disk or
+uploaded to the remote server.
 """
 
 from __future__ import annotations
-
-from pathlib import Path
-import wave
 
 import numpy as np
 
@@ -56,22 +53,6 @@ def decode_pcm16_bytes(raw: bytes, channels: int = 1) -> np.ndarray:
         return np.ascontiguousarray(pcm, dtype=np.float32)
 
     return _select_active_channel(pcm.reshape(-1, channels))
-
-
-def load_wav_pcm16(path: str | Path) -> tuple[np.ndarray, int]:
-    """Read a 16-bit PCM WAV file via stdlib ``wave`` and return ``(mono_float32, sample_rate)``."""
-    with wave.open(str(path), "rb") as wf:
-        channels = wf.getnchannels()
-        sample_width = wf.getsampwidth()
-        framerate = wf.getframerate()
-        raw = wf.readframes(wf.getnframes())
-
-    if sample_width != 2:
-        raise ValueError(f"Unsupported WAV sample width: {sample_width} bytes (expected 16-bit PCM)")
-    if framerate <= 0:
-        raise ValueError(f"Invalid WAV sample rate: {framerate}")
-
-    return decode_pcm16_bytes(raw, channels=channels), framerate
 
 
 def highpass_filter(
@@ -139,14 +120,18 @@ def normalize_speech(
     return np.ascontiguousarray(audio * np.float32(gain), dtype=np.float32)
 
 
-def load_and_preprocess_wav(
-    path: str | Path,
+def preprocess_audio(
+    samples: np.ndarray,
+    sample_rate: int = TARGET_SAMPLE_RATE,
     *,
     cutoff_hz: float = DEFAULT_HIGHPASS_CUTOFF_HZ,
-) -> tuple[np.ndarray, int]:
-    """Load a 16-bit PCM WAV into a clean mono ``float32`` waveform and its sample rate."""
-    mono, rate = load_wav_pcm16(path)
-    if mono.size == 0:
-        return mono, rate
-    filtered = highpass_filter(mono, sample_rate=rate, cutoff_hz=cutoff_hz)
-    return normalize_speech(filtered), rate
+) -> np.ndarray:
+    """Preprocess an in-memory ``float32`` waveform into clean mono speech for offline ASR."""
+    if sample_rate <= 0:
+        raise ValueError(f"Invalid sample rate: {sample_rate}")
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    mono = _select_active_channel(arr) if arr.ndim == 2 else arr.reshape(-1)
+    filtered = highpass_filter(mono, sample_rate=sample_rate, cutoff_hz=cutoff_hz)
+    return normalize_speech(filtered)

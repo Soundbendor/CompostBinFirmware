@@ -48,7 +48,6 @@ class OfflineScanQueueTests(unittest.TestCase):
             "depthImage",
             "heatmapImage",
             "topologyMap",
-            "voiceRecording",
         ):
             p = self.data_dir / f"{uid}-{key}"
             p.write_bytes(b"synthetic")
@@ -221,9 +220,26 @@ class OfflineScanQueueTests(unittest.TestCase):
         q.enqueue("fresh", self.sample_files("fresh"), self.sample_nested_data())
         self.assertEqual(q.pending_uids(), {"fresh"})
 
+    def test_enqueue_can_persist_transcription_in_single_write(self):
+        q = self.make_queue()
+        before = q._conn.total_changes
+        q.enqueue(
+            "pre-done",
+            self.sample_files("pre-done"),
+            self.sample_nested_data(),
+            transcription="coffee grounds",
+        )
+        self.assertEqual(q._conn.total_changes, before + 1)
+        rec = q.get("pre-done")
+        self.assertEqual(rec.transcription, "coffee grounds")
+        self.assertFalse(rec.needs_transcription)
+
     def test_missing_media_files_detection(self):
         files = self.sample_files("check")
         self.assertEqual(missing_media_files(files), [])
+        # Legacy voiceRecording key pointing to a deleted wav is not required.
+        files_with_legacy = dict(files, voiceRecording=str(self.data_dir / "deleted.wav"))
+        self.assertEqual(missing_media_files(files_with_legacy), [])
         Path(files["depthImage"]).unlink()
         self.assertEqual(missing_media_files(files), ["depthImage"])
 

@@ -179,17 +179,15 @@ COPY media /firmware/media
 COPY src /firmware/src
 RUN rm -rf /firmware/src/tests
 
-# Verify audio DSP decoding, native shared libraries, and offline ONNX ASR + VAD loading on ARM64.
+# Verify in-memory audio DSP, native shared libraries, and offline ONNX ASR + VAD loading on ARM64.
 RUN --mount=type=bind,source=src/tests/smoke/test_audio_decoder.py,target=/tmp/test_audio_decoder.py \
     PYTHONPATH=/firmware/src /firmware/.venv/bin/python3 /tmp/test_audio_decoder.py \
     && PYTHONPATH=/firmware/src /firmware/.venv/bin/python3 -c "\
-import ctypes, tempfile, wave, balena, bluez_peripheral, bme68x, gpiod, httpx, numpy, onnx_asr, onnxruntime, PIL, pyaudio, pyrealsense2; \
+import ctypes, balena, bluez_peripheral, bme68x, gpiod, httpx, numpy, onnx_asr, onnxruntime, PIL, pyaudio, pyrealsense2; \
 ctypes.CDLL('liblgpio.so.1'); \
 from drivers.sensors.AudioTranscriber import AudioTranscriber; \
 t = AudioTranscriber('/firmware/models/parakeet-tdt-0.6b-v3', '/firmware/models/silero-vad'); \
-with tempfile.NamedTemporaryFile(suffix='.wav') as tmp: \
-    w = wave.open(tmp.name, 'wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b'\x00\x00' * 16000); w.close(); \
-    assert t.transcribe(tmp.name) == ''"
+assert t.transcribe(numpy.zeros(16000, dtype=numpy.float32), sample_rate=16000) == ''"
 
 COPY entrypoint.sh /firmware/entrypoint.sh
 RUN chmod +x /firmware/entrypoint.sh

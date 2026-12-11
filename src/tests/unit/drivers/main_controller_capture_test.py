@@ -6,6 +6,8 @@ import sys
 from types import ModuleType
 from unittest.mock import patch
 
+import numpy as np
+
 
 def _load_main_controller_module():
     stubs = {
@@ -86,19 +88,20 @@ def _build_controller(module, *, auto_ack_camera_ready: bool = True):
     controller.publisherQueue = Queue()
     controller.pretranscribeQueue = Queue()
 
-    controller.soundControllerConnection, sound_child = Pipe()
+    controller.soundControllerQueue = Queue()
     controller.realsenseControllerConenction, realsense_child = Pipe()
     controller.mlxControllerConenction, mlx_child = Pipe()
-    return controller, sound_child, realsense_child, mlx_child
+    return controller, controller.soundControllerQueue, realsense_child, mlx_child
 
 
 def test_collect_data_waits_for_camera_ready_and_enqueues_on_success():
     module = _load_main_controller_module()
-    controller, sound_child, realsense_child, mlx_child = _build_controller(
+    controller, sound_queue, realsense_child, mlx_child = _build_controller(
         module, auto_ack_camera_ready=True
     )
 
-    sound_child.send({"voiceRecording": "../data/voice.wav"})
+    sample_audio = np.ones(1600, dtype=np.float32) * 0.1
+    sound_queue.put({"audio": sample_audio, "sample_rate": 16000})
     realsense_child.send(
         {
             "topologyMap": "../data/depth.ply",
@@ -117,26 +120,26 @@ def test_collect_data_waits_for_camera_ready_and_enqueues_on_success():
         "LEDDriver.CAMERA"
     ) < controller.manager.events_set.index("Realsense.CAPTURE")
 
-    uid, file_names, payload_json, failed_once = controller.publisherQueue.get(timeout=1.0)
+    uid, file_names, payload_json, audio_payload = controller.publisherQueue.get(timeout=1.0)
     assert uid
-    assert failed_once is False
+    assert audio_payload is None
     assert set(file_names) == {
-        "voiceRecording",
         "topologyMap",
         "depthImage",
         "colorImage",
         "heatmapImage",
     }
+    assert "voiceRecording" not in file_names
     assert payload_json["NAU7802"]["data"]["weight_delta"] == 25.0
 
 
 def test_collect_data_proceeds_after_camera_ready_timeout():
     module = _load_main_controller_module()
-    controller, sound_child, realsense_child, mlx_child = _build_controller(
+    controller, sound_queue, realsense_child, mlx_child = _build_controller(
         module, auto_ack_camera_ready=False
     )
 
-    sound_child.send({"voiceRecording": "../data/voice.wav"})
+    sound_queue.put({"audio": np.zeros(0, dtype=np.float32), "sample_rate": 16000})
     realsense_child.send(
         {
             "topologyMap": "../data/depth.ply",
@@ -156,20 +159,21 @@ def test_collect_data_proceeds_after_camera_ready_timeout():
     uid, file_names, _, _ = controller.publisherQueue.get(timeout=1.0)
     assert uid
     assert "colorImage" in file_names
+    assert "voiceRecording" not in file_names
+    # Silent empty array skips pre-transcription dispatch completely.
+    assert controller.pretranscribeQueue.empty()
 
 
 def test_collect_data_aborts_cleanly_and_cleans_partial_files_on_realsense_error(tmp_path):
     module = _load_main_controller_module()
-    controller, sound_child, realsense_child, mlx_child = _build_controller(
+    controller, sound_queue, realsense_child, mlx_child = _build_controller(
         module, auto_ack_camera_ready=True
     )
 
-    voice_file = tmp_path / "voice.wav"
     heat_file = tmp_path / "heat.jpg"
-    voice_file.write_bytes(b"wav")
     heat_file.write_bytes(b"jpg")
 
-    sound_child.send({"voiceRecording": str(voice_file)})
+    sound_queue.put({"audio": np.ones(160, dtype=np.float32), "sample_rate": 16000})
     realsense_child.send({"error": "D401 wedged"})
     mlx_child.send({"heatmapImage": str(heat_file)})
 
@@ -177,9 +181,8 @@ def test_collect_data_aborts_cleanly_and_cleans_partial_files_on_realsense_error
         ok = controller.collectData()
 
     assert ok is False
-    assert not voice_file.exists()
     assert not heat_file.exists()
-    assert not controller.soundControllerConnection.poll()
+    assert sound_queue.empty()
     assert not controller.mlxControllerConenction.poll()
     assert "LEDDriver.ERROR" in controller.manager.events_set
     assert "LEDDriver.NONE" in controller.manager.events_set
@@ -188,18 +191,17 @@ def test_collect_data_aborts_cleanly_and_cleans_partial_files_on_realsense_error
 
 def test_collect_data_aborts_cleanly_and_cleans_partial_files_on_mlx_error(tmp_path):
     module = _load_main_controller_module()
-    controller, sound_child, realsense_child, mlx_child = _build_controller(
+    controller, sound_queue, realsense_child, mlx_child = _build_controller(
         module, auto_ack_camera_ready=True
     )
 
-    voice_file = tmp_path / "voice.wav"
     color_file = tmp_path / "color.jpg"
     depth_file = tmp_path / "depth.jpg"
     ply_file = tmp_path / "depth.ply"
-    for f in (voice_file, color_file, depth_file, ply_file):
+    for f in (color_file, depth_file, ply_file):
         f.write_bytes(b"synthetic")
 
-    sound_child.send({"voiceRecording": str(voice_file)})
+    sound_queue.put({"audio": np.ones(160, dtype=np.float32), "sample_rate": 16000})
     realsense_child.send(
         {
             "topologyMap": str(ply_file),
@@ -213,9 +215,9 @@ def test_collect_data_aborts_cleanly_and_cleans_partial_files_on_mlx_error(tmp_p
         ok = controller.collectData()
 
     assert ok is False
-    for f in (voice_file, color_file, depth_file, ply_file):
+    for f in (color_file, depth_file, ply_file):
         assert not f.exists()
-    assert not controller.soundControllerConnection.poll()
+    assert sound_queue.empty()
     assert not controller.realsenseControllerConenction.poll()
     assert not controller.mlxControllerConenction.poll()
     assert "LEDDriver.ERROR" in controller.manager.events_set
@@ -237,11 +239,12 @@ def test_validate_capture_result_checks_type_error_missing_and_invalid_paths():
 
 def test_collect_data_dispatches_pretranscription_before_load_cell_debounce():
     module = _load_main_controller_module()
-    controller, sound_child, realsense_child, mlx_child = _build_controller(
+    controller, sound_queue, realsense_child, mlx_child = _build_controller(
         module, auto_ack_camera_ready=True
     )
 
-    sound_child.send({"voiceRecording": "../data/voice.wav"})
+    sample_audio = np.linspace(-0.2, 0.2, 800, dtype=np.float32)
+    sound_queue.put({"audio": sample_audio, "sample_rate": 16000})
     realsense_child.send(
         {
             "topologyMap": "../data/depth.ply",
@@ -264,8 +267,9 @@ def test_collect_data_dispatches_pretranscription_before_load_cell_debounce():
 
     assert ok is True
     assert len(pretranscribe_seen_before_sleep) == 1
-    pre_uid, pre_path = pretranscribe_seen_before_sleep[0]
-    assert pre_path == "../data/voice.wav"
+    pre_uid, pre_audio, pre_sr = pretranscribe_seen_before_sleep[0]
+    assert pre_sr == 16000
+    assert np.array_equal(pre_audio, sample_audio)
 
     pub_uid, _, _, _ = controller.publisherQueue.get(timeout=1.0)
     assert pub_uid == pre_uid
@@ -273,16 +277,14 @@ def test_collect_data_dispatches_pretranscription_before_load_cell_debounce():
 
 def test_collect_data_does_not_dispatch_pretranscription_on_camera_error(tmp_path):
     module = _load_main_controller_module()
-    controller, sound_child, realsense_child, mlx_child = _build_controller(
+    controller, sound_queue, realsense_child, mlx_child = _build_controller(
         module, auto_ack_camera_ready=True
     )
 
-    voice_file = tmp_path / "voice.wav"
     heat_file = tmp_path / "heat.jpg"
-    voice_file.write_bytes(b"wav")
     heat_file.write_bytes(b"jpg")
 
-    sound_child.send({"voiceRecording": str(voice_file)})
+    sound_queue.put({"audio": np.ones(160, dtype=np.float32), "sample_rate": 16000})
     realsense_child.send({"error": "RealSense timeout"})
     mlx_child.send({"heatmapImage": str(heat_file)})
 

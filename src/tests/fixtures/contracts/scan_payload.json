@@ -3,7 +3,6 @@
   "depthImage": "depthImage_2026-01-02--03-04-05.jpg",
   "heatmapImage": "heatmap_2026-01-02--03-04-05.jpg",
   "topologyMap": "depth_2026-01-02--03-04-05.ply",
-  "voiceRecording": "downsampledAudio_2026-01-02--03-04-05.wav",
   "total_weight": 1250.5,
   "weight_delta": 42.25,
   "temperature": 24.5,

@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 from time import monotonic
 
-from helpers.audio_dsp import load_and_preprocess_wav
+import numpy as np
+
+from helpers.audio_dsp import TARGET_SAMPLE_RATE, preprocess_audio
 
 DEFAULT_MODEL_NAME = "nemo-parakeet-tdt-0.6b-v3"
 DEFAULT_MODEL_PATH = "/firmware/models/parakeet-tdt-0.6b-v3"
@@ -176,9 +178,13 @@ class AudioTranscriber:
         self.cpu_threads = cpu_threads
         self.use_vad = use_vad
 
-    def transcribe(self, inputFile: str) -> str:
+    def transcribe(
+        self,
+        audio: np.ndarray,
+        sample_rate: int = TARGET_SAMPLE_RATE,
+    ) -> str:
         start_time = monotonic()
-        waveform, sample_rate = load_and_preprocess_wav(inputFile)
+        waveform = preprocess_audio(audio, sample_rate=sample_rate)
         if waveform.size == 0:
             logging.info("Transcription skipped empty audio in %.2f seconds", monotonic() - start_time)
             return ""

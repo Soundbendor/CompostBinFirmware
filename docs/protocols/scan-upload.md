@@ -7,16 +7,17 @@ This document records the firmware's current wire format. It is descriptive, not
 - Method and path: `POST /api/scan`
 - Authentication header: `token: <device API key>`
 - Content type: `multipart/form-data`
-- Form field `files`: repeated five times, in the order shown below
+- Form field `files`: repeated four times, in the order shown below
 - Form field `data`: a JSON document encoded as a string
 
-The five required file kinds are:
+The four required file kinds are:
 
 1. `colorImage`
 2. `depthImage`
 3. `heatmapImage`
 4. `topologyMap`
-5. `voiceRecording`
+
+User speech audio (`.wav`) is transcribed strictly in memory on the device and is **never** persisted to disk or uploaded to `/api/scan`.
 
 The JSON object currently contains:
 
@@ -26,7 +27,6 @@ The JSON object currently contains:
 | `depthImage` | string | Basename of the colorized depth image |
 | `heatmapImage` | string | Basename of the thermal image |
 | `topologyMap` | string | Basename of the PLY topology file |
-| `voiceRecording` | string | Basename of the WAV recording |
 | `total_weight` | number | NAU7802 current weight |
 | `weight_delta` | number | Current weight minus the pre-scan baseline |
 | `temperature` | number | BME688 temperature in Celsius |
@@ -38,6 +38,7 @@ The JSON object currently contains:
 | `transcription` | string | Local speech transcription |
 | `deviceID` | string | Raspberry Pi serial number |
 | `commitID` | null/string | Currently always `null` in this branch |
+| `balena_uuid` | null/string | OpenBalena device UUID from `BALENA_DEVICE_UUID`, or `null` |
 
 A sanitized representative payload is stored at `src/tests/fixtures/contracts/scan_payload.json`.
 

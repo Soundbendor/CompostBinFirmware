@@ -14,20 +14,18 @@ if __name__ == "__main__":
     os.chdir(path.parent.absolute().parent.absolute())
 
     logger = Logging()
-    mainControllerConnection, soundControllerConnection = multiprocessing.Pipe()
-    manager = DriverManager(SoundController(soundControllerConnection))
+    soundControllerQueue = multiprocessing.Queue()
+    manager = DriverManager(SoundController(soundControllerQueue, muted=False))
     while True:
         try:
             manager.setEvent("SoundController.RECORD")
             while manager.getEvent("SoundController.RECORD"):
                 sleep(0.2)
 
-            # Add the transcribed text into the JSON document, only update if value was returned
-            transcription = mainControllerConnection.recv()
-            if len(transcription) > 1:
-                manager.getData()["SoundController"]["data"]["TranscribedText"] = transcription
-
-            print(manager.getJSON())
+            result = soundControllerQueue.get()
+            audio = result.get("audio") if isinstance(result, dict) else None
+            samples = getattr(audio, "size", 0) if audio is not None else 0
+            print(f"Captured {samples} in-memory samples at {result.get('sample_rate')} Hz")
         except KeyboardInterrupt:
             break
 

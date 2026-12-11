@@ -9,7 +9,6 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-import wave
 
 import numpy as np
 
@@ -124,19 +123,12 @@ def create_fake_model_files(root_dir):
     return str(model_dir), str(vad_dir)
 
 
-def write_synthetic_wav(path, *, duration_s=0.1, freq_hz=440.0, amplitude=0.2):
+def make_synthetic_waveform(*, duration_s=0.1, freq_hz=440.0, amplitude=0.2):
     n = int(round(16000 * duration_s))
     if n == 0:
-        samples = np.zeros(0, dtype="<i2")
-    else:
-        t = np.arange(n, dtype=np.float32) / 16000.0
-        samples = np.round(amplitude * np.sin(2.0 * np.pi * freq_hz * t) * 32767.0).astype("<i2")
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(16000)
-        wf.writeframes(samples.tobytes())
-    return str(path)
+        return np.zeros(0, dtype=np.float32)
+    t = np.arange(n, dtype=np.float32) / 16000.0
+    return (amplitude * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
 
 
 def initialize_in_child(publisher, model_dir, vad_dir, result):
@@ -248,12 +240,14 @@ class AudioTranscriberTests(unittest.TestCase):
         self.assertEqual(transcriber.cpu_threads, DEFAULT_CPU_THREADS)
 
     def test_consumes_vad_segments_and_passes_preprocessed_float32_waveform(self):
-        wav_path = write_synthetic_wav(Path(self.temp.name) / "speech.wav")
+        input_audio = make_synthetic_waveform()
         self.vad_model.recognize.return_value = iter(
             [SimpleNamespace(text=" apple"), SimpleNamespace(text=" peel ")]
         )
         transcriber = AudioTranscriber(self.model_dir, self.vad_dir)
-        self.assertEqual(transcriber.transcribe(wav_path), "apple peel")
+        self.assertEqual(
+            transcriber.transcribe(input_audio, sample_rate=16000), "apple peel"
+        )
 
         self.vad_model.recognize.assert_called_once()
         waveform = self.vad_model.recognize.call_args.args[0]
@@ -263,26 +257,24 @@ class AudioTranscriberTests(unittest.TestCase):
             self.vad_model.recognize.call_args.kwargs, {"sample_rate": 16000}
         )
 
-    def test_silence_and_empty_wav_return_empty_string(self):
-        wav_path = write_synthetic_wav(
-            Path(self.temp.name) / "silence.wav", amplitude=0.0
-        )
+    def test_silence_and_empty_audio_return_empty_string(self):
+        silence = make_synthetic_waveform(amplitude=0.0)
         self.vad_model.recognize.return_value = iter([])
         transcriber = AudioTranscriber(self.model_dir, self.vad_dir)
-        self.assertEqual(transcriber.transcribe(wav_path), "")
+        self.assertEqual(transcriber.transcribe(silence, sample_rate=16000), "")
 
-        empty_wav = write_synthetic_wav(
-            Path(self.temp.name) / "empty.wav", duration_s=0.0
-        )
+        empty_audio = make_synthetic_waveform(duration_s=0.0)
         self.vad_model.recognize.reset_mock()
-        self.assertEqual(transcriber.transcribe(empty_wav), "")
+        self.assertEqual(transcriber.transcribe(empty_audio, sample_rate=16000), "")
         self.vad_model.recognize.assert_not_called()
 
     def test_non_vad_string_return_contract(self):
-        wav_path = write_synthetic_wav(Path(self.temp.name) / "plain.wav")
+        input_audio = make_synthetic_waveform()
         self.base_model.recognize.return_value = " coffee grounds "
         transcriber = AudioTranscriber(self.model_dir, use_vad=False)
-        self.assertEqual(transcriber.transcribe(wav_path), "coffee grounds")
+        self.assertEqual(
+            transcriber.transcribe(input_audio, sample_rate=16000), "coffee grounds"
+        )
         self.load_vad.assert_not_called()
 
 
@@ -318,10 +310,9 @@ class PublisherTranscriptionTests(unittest.TestCase):
         self.addCleanup(publisher.kill)
         return publisher
 
-    def enqueue(self, publisher, uid="synthetic-scan"):
+    def enqueue(self, publisher, uid="synthetic-scan", *, with_audio=True):
         files = {}
         for field in [
-            "voiceRecording",
             "colorImage",
             "depthImage",
             "heatmapImage",
@@ -333,7 +324,8 @@ class PublisherTranscriptionTests(unittest.TestCase):
         data = {
             "SoundController": {"data": {"TranscribedText": ""}},
         }
-        publisher.dataQueue.put((uid, files, data, False))
+        audio_payload = (make_synthetic_waveform(), 16000) if with_audio else None
+        publisher.dataQueue.put((uid, files, data, audio_payload))
         return files
 
     def test_constructor_does_not_load_a_native_model_or_sqlite_connection(self):
@@ -390,7 +382,37 @@ class PublisherTranscriptionTests(unittest.TestCase):
         self.assertEqual(len(self.requests.uploads), 1)
         self.assertTrue(all(not Path(path).exists() for path in files.values()))
 
-    def test_failed_scan_is_retained_and_survives_restart(self):
+    def test_transient_transcription_failure_retries_in_memory_and_succeeds(self):
+        clock = FakeClock()
+        publisher = self.publisher(
+            clock=clock,
+            jitter_fn=lambda _lo, _hi: 1.0,
+            queue_poll_timeout=0.0,
+        )
+        files = self.enqueue(publisher)
+        publisher.transcriber = Mock()
+        publisher.transcriber.transcribe.side_effect = [
+            RuntimeError("bad audio"),
+            "apple peel",
+        ]
+        with self.assertLogs(level="ERROR"):
+            publisher.measure()
+        self.assertEqual(publisher.queue.pending_uids(), {"synthetic-scan"})
+        self.assertIn("synthetic-scan", publisher._pending_audio)
+        self.assertEqual(self.requests.uploads, [])
+        self.assertTrue(all(Path(path).exists() for path in files.values()))
+
+        clock.advance(publisher.backoff.retry_base_seconds)
+        publisher.measure()
+        self.assertEqual(
+            self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
+            "apple peel",
+        )
+        self.assertEqual(publisher.queue.pending_uids(), set())
+        self.assertNotIn("synthetic-scan", publisher._pending_audio)
+        self.assertTrue(all(not Path(path).exists() for path in files.values()))
+
+    def test_failed_scan_survives_restart_with_empty_transcription_when_ram_audio_lost(self):
         clock = FakeClock()
         publisher = self.publisher(
             clock=clock,
@@ -406,15 +428,18 @@ class PublisherTranscriptionTests(unittest.TestCase):
         self.assertEqual(self.requests.uploads, [])
         self.assertTrue(all(Path(path).exists() for path in files.values()))
 
+        # Simulate container restart before ASR succeeded: in-memory audio is gone,
+        # so the visual/spatial scan still uploads cleanly with empty transcription.
         publisher.kill()
         restarted = self.publisher(clock=clock, queue_poll_timeout=0.0)
         with patch("drivers.sensors.AsyncPublisher.AudioTranscriber") as factory:
-            factory.return_value.transcribe.return_value = "apple peel"
             restarted.initialize()
-            restarted.measure()
+            with self.assertLogs(level="WARNING"):
+                restarted.measure()
+        factory.return_value.transcribe.assert_not_called()
         self.assertEqual(
             self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
-            "apple peel",
+            "",
         )
         self.assertEqual(restarted.queue.pending_uids(), set())
         self.assertTrue(all(not Path(path).exists() for path in files.values()))
@@ -430,8 +455,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
             jitter_fn=lambda _lo, _hi: 1.0,
             queue_poll_timeout=0.0,
         )
-        files = self.enqueue(publisher)
-        write_synthetic_wav(files["voiceRecording"])
+        self.enqueue(publisher)
         publisher.transcriber = AudioTranscriber.__new__(AudioTranscriber)
         publisher.transcriber.model = Mock()
         publisher.transcriber.model.recognize.side_effect = [
@@ -641,7 +665,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
             if key != "colorImage":
                 self.assertTrue(Path(path).exists())
 
-    def test_repeated_transcription_errors_dead_letter_at_cap(self):
+    def test_repeated_transcription_errors_degrade_to_empty_transcription_and_upload(self):
         clock = FakeClock()
         publisher = self.publisher(
             clock=clock,
@@ -650,9 +674,9 @@ class PublisherTranscriptionTests(unittest.TestCase):
             max_transcription_attempts=3,
             queue_poll_timeout=0.0,
         )
-        files = self.enqueue(publisher, "scan-corrupt-wav")
+        files = self.enqueue(publisher, "scan-bad-asr")
         publisher.transcriber = Mock()
-        publisher.transcriber.transcribe.side_effect = RuntimeError("corrupt wav")
+        publisher.transcriber.transcribe.side_effect = RuntimeError("corrupt audio")
 
         with self.assertLogs(level="ERROR"):
             publisher.measure()
@@ -661,9 +685,16 @@ class PublisherTranscriptionTests(unittest.TestCase):
             clock.advance(10.0)
             publisher.measure()
 
-        self.assertIn("scan-corrupt-wav", publisher.queue.dead_letter_uids())
-        self.assertTrue(all(Path(p).exists() for p in files.values()))
         self.assertEqual(publisher.transcriber.transcribe.call_count, 3)
+        self.assertEqual(publisher.queue.dead_letter_uids(), set())
+        self.assertEqual(publisher.queue.pending_uids(), set())
+        self.assertNotIn("scan-bad-asr", publisher._pending_audio)
+        self.assertEqual(len(self.requests.uploads), 1)
+        self.assertEqual(
+            self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
+            "",
+        )
+        self.assertTrue(all(not Path(p).exists() for p in files.values()))
 
     def test_auth_blocked_401_backs_off_and_wakes_immediately_on_new_key(self):
         clock = FakeClock()
@@ -753,7 +784,6 @@ class PublisherTranscriptionTests(unittest.TestCase):
 
         files = {}
         for field in (
-            "voiceRecording",
             "colorImage",
             "depthImage",
             "heatmapImage",
@@ -763,8 +793,9 @@ class PublisherTranscriptionTests(unittest.TestCase):
             path.write_bytes(b"synthetic fixture")
             files[field] = str(path)
 
-        # Simulate MainController dispatching pre-transcription before the 6s sleep.
-        pre_queue.put(("scan-pre", files["voiceRecording"]))
+        waveform = make_synthetic_waveform()
+        # Simulate MainController dispatching in-memory pre-transcription before the 6s sleep.
+        pre_queue.put(("scan-pre", waveform, 16000))
         publisher.measure()
         self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
         self.assertEqual(self.requests.uploads, [])
@@ -775,7 +806,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
                 "scan-pre",
                 files,
                 {"SoundController": {"data": {"TranscribedText": ""}}},
-                False,
+                None,
             )
         )
         publisher.measure()
@@ -786,7 +817,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
             "coffee grounds",
         )
 
-    def test_pretranscribe_error_falls_back_cleanly_to_durable_queue_transcription(self):
+    def test_pretranscribe_error_falls_back_cleanly_to_in_memory_queue_retry(self):
         pre_queue = Queue()
         publisher = self.publisher(
             pretranscribeQueue=pre_queue,
@@ -798,20 +829,94 @@ class PublisherTranscriptionTests(unittest.TestCase):
             "banana peel",
         ]
 
-        files = self.enqueue(publisher, "scan-fallback")
+        files = self.enqueue(publisher, "scan-fallback", with_audio=False)
         # Clear dataQueue temporarily so pretranscribe runs first.
         queued_item = publisher.dataQueue.get_nowait()
-        pre_queue.put(("scan-fallback", files["voiceRecording"]))
+        pre_queue.put(("scan-fallback", make_synthetic_waveform(), 16000))
         with self.assertLogs(level="WARNING"):
             publisher.measure()
+        self.assertIn("scan-fallback", publisher._pending_audio)
 
         publisher.dataQueue.put(queued_item)
         publisher.measure()
         self.assertEqual(publisher.transcriber.transcribe.call_count, 2)
+        self.assertNotIn("scan-fallback", publisher._pending_audio)
         self.assertEqual(len(self.requests.uploads), 1)
         self.assertEqual(
             self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
             "banana peel",
+        )
+
+    def test_silent_scan_without_audio_skips_transcriber_and_uploads_empty_text(self):
+        publisher = self.publisher(queue_poll_timeout=0.0)
+        publisher.transcriber = Mock()
+        files = self.enqueue(publisher, "scan-silent", with_audio=False)
+
+        publisher.measure()
+        publisher.transcriber.transcribe.assert_not_called()
+        self.assertEqual(len(self.requests.uploads), 1)
+        self.assertEqual(
+            self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
+            "",
+        )
+        self.assertTrue(all(not Path(p).exists() for p in files.values()))
+
+    def test_initialize_sweeps_persisted_legacy_wav_files_only(self):
+        legacy_1 = self.data_dir / "downsampledAudio_2026-01-01--00-00-00.wav"
+        legacy_2 = self.data_dir / "voiceRecording_2026-01-01--00-00-01.wav"
+        keep_image = self.data_dir / "colorImage_2026-01-01--00-00-00.jpg"
+        keep_config = self.data_dir / "config.json"
+        for p in (legacy_1, legacy_2, keep_image, keep_config):
+            p.write_bytes(b"synthetic")
+
+        publisher = self.publisher(queue_poll_timeout=0.0)
+        with patch("drivers.sensors.AsyncPublisher.AudioTranscriber"):
+            publisher.initialize()
+
+        self.assertFalse(legacy_1.exists())
+        self.assertFalse(legacy_2.exists())
+        self.assertTrue(keep_image.exists())
+        self.assertTrue(keep_config.exists())
+
+    def test_legacy_queued_row_purges_voice_recording_without_uploading(self):
+        publisher = self.publisher(queue_poll_timeout=0.0)
+        queue = publisher._ensure_queue()
+        files = {}
+        for field in ("colorImage", "depthImage", "heatmapImage", "topologyMap"):
+            p = self.data_dir / f"legacy-{field}.jpg"
+            p.write_bytes(b"synthetic")
+            files[field] = str(p)
+        legacy_wav = self.data_dir / "downsampledAudio_2026-01-01--01-02-03.wav"
+        legacy_wav.write_bytes(b"RIFFlegacy")
+        files["voiceRecording"] = str(legacy_wav)
+
+        with queue._conn:
+            queue._conn.execute(
+                "INSERT INTO scans (uid, files_json, payload_json, transcription, dead_letter, created_at) "
+                "VALUES (?, ?, ?, ?, 0, ?)",
+                (
+                    "legacy-row",
+                    json.dumps(files),
+                    json.dumps({"SoundController": {"data": {"TranscribedText": ""}}}),
+                    "old speech text",
+                    1.0,
+                ),
+            )
+
+        publisher.transcriber = Mock()
+        publisher.measure()
+
+        self.assertFalse(legacy_wav.exists())
+        self.assertEqual(len(self.requests.uploads), 1)
+        uploaded_files, uploaded_data = self.requests.uploads[0]
+        self.assertNotIn("voiceRecording", uploaded_files)
+        self.assertEqual(
+            set(uploaded_files.keys()),
+            {"colorImage", "depthImage", "heatmapImage", "topologyMap"},
+        )
+        self.assertEqual(
+            uploaded_data["SoundController"]["data"]["TranscribedText"],
+            "old speech text",
         )
 
 
@@ -823,9 +928,9 @@ class RequestHandlerStatusCodeAndPayloadTests(unittest.TestCase):
             "depthImage",
             "heatmapImage",
             "topologyMap",
-            "voiceRecording",
         ):
-            p = directory / f"{field}.dat"
+            ext = "ply" if field == "topologyMap" else "jpg"
+            p = directory / f"{field}.{ext}"
             p.write_bytes(b"synthetic")
             file_names[field] = str(p)
         return file_names
@@ -852,8 +957,9 @@ class RequestHandlerStatusCodeAndPayloadTests(unittest.TestCase):
 
             def post(self, endpoint, files=None, data=None):
                 captured["payload"] = json.loads(data["data"])
-                for _, handle in files or []:
-                    handle.close()
+                captured["file_names"] = [
+                    os.path.basename(handle.name) for _, handle in files or []
+                ]
                 return FakeNonJsonResponse()
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -893,6 +999,9 @@ class RequestHandlerStatusCodeAndPayloadTests(unittest.TestCase):
         self.assertEqual(captured["payload"]["transcription"], "apple peel")
         self.assertEqual(captured["payload"]["total_weight"], 1.0)
         self.assertNotIn("userTrigger", captured["payload"])
+        self.assertNotIn("voiceRecording", captured["payload"])
+        self.assertEqual(len(captured["file_names"]), 4)
+        self.assertFalse(any(name.endswith(".wav") for name in captured["file_names"]))
 
 
 if __name__ == "__main__":

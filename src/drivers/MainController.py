@@ -27,6 +27,7 @@ from drivers.sensors.SoundController import SoundController
 
 # Additional Helper Methods
 from helpers import CalibrationLoader, Logging, read_cpu_serial
+from helpers.audio_dsp import TARGET_SAMPLE_RATE
 
 _PLACEHOLDER_SERIALS = frozenset({"", "0000000000000000", "ERROR000000000"})
 CAMERA_LED_READY_TIMEOUT_SECONDS = 1.0
@@ -82,8 +83,9 @@ class MainController:
         if not os.path.exists("../data/"):
             os.mkdir("../data/")
 
-        # Create pipes to all proccesses that create files so we can retrieve the file name that they save the most recent data as
-        self.soundControllerConnection, soundControllerConnection = Pipe()
+        # Create pipes for camera drivers that write media files, and a non-blocking
+        # queue for SoundController's in-memory speech audio buffer.
+        self.soundControllerQueue = Queue()
         self.realsenseControllerConenction, realsenseControllerConenction = Pipe()
         self.mlxControllerConenction, mlxControllerConenction = Pipe()
 
@@ -106,7 +108,7 @@ class MainController:
             MLX90640(mlxControllerConenction),
             LidSwitch(),
             RealsenseCam(realsenseControllerConenction),
-            SoundController(soundControllerConnection, self.isMuted),
+            SoundController(self.soundControllerQueue, self.isMuted),
             AsyncPublisher(
                 self.publisherQueue, pretranscribeQueue=self.pretranscribeQueue
             ),
@@ -317,8 +319,8 @@ class MainController:
         ):
             time.sleep(0.2)
 
-        # Grab dictionaries of the file paths generated from the Realsense module and the MLX90640 module and microphone
-        sound_files = self.soundControllerConnection.recv()
+        # Grab captured in-memory speech audio plus visual/spatial file dictionaries
+        sound_result = self.soundControllerQueue.get()
         realsense_files = self.realsenseControllerConenction.recv()
         mlx_files = self.mlxControllerConenction.recv()
 
@@ -334,29 +336,35 @@ class MainController:
                     error,
                 )
                 self.manager.setEvent("SoundController.STOP_RECORDING")
-                self._cleanupPartialCaptureFiles(
-                    sound_files, realsense_files, mlx_files
-                )
+                self._cleanupPartialCaptureFiles(realsense_files, mlx_files)
                 self.manager.setEvent("LEDDriver.ERROR")
                 time.sleep(2)
                 self.manager.setEvent("LEDDriver.NONE")
                 return False
 
-        fileNames.update(sound_files)
         fileNames.update(realsense_files)
         fileNames.update(mlx_files)
 
-        # Set the light to yellow before recording the
+        # Set the light to yellow before load-cell settling and publishing
         self.manager.setEvent("LEDDriver.PROCESSING")
 
         # Mint the scan UUID now and start local ASR while waiting for load-cell debounce.
         uid = str(uuid.uuid4())
         pretranscribe_queue = getattr(self, "pretranscribeQueue", None)
-        voice_path = fileNames.get("voiceRecording")
-        if pretranscribe_queue is not None and isinstance(voice_path, str) and voice_path:
-            pretranscribe_queue.put((uid, voice_path))
+        audio = sound_result.get("audio") if isinstance(sound_result, dict) else None
+        sample_rate = (
+            int(sound_result.get("sample_rate", TARGET_SAMPLE_RATE))
+            if isinstance(sound_result, dict)
+            else TARGET_SAMPLE_RATE
+        )
+        if (
+            pretranscribe_queue is not None
+            and audio is not None
+            and getattr(audio, "size", 0) > 0
+        ):
+            pretranscribe_queue.put((uid, audio, sample_rate))
 
-        # Add the most recent batch of data to the transcription and publishing queue
+        # Add the most recent batch of data to the publishing queue
 
         self.manager.setEvent("SoundController.STOP_RECORDING")
 
@@ -366,7 +374,7 @@ class MainController:
         data["NAU7802"]["data"]["weight_delta"].value = (
             data["NAU7802"]["data"]["weight"].value - self.startingWeight
         )
-        self.publisherQueue.put((uid, fileNames, self.manager.getJSON(), False))
+        self.publisherQueue.put((uid, fileNames, self.manager.getJSON(), None))
         return True
 
     def _createSerialReporter(self) -> BalenaTagReporter | None:

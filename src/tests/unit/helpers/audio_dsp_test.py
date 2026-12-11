@@ -1,37 +1,18 @@
-"""Unit tests for pure-NumPy WAV decoding and in-memory speech DSP."""
+"""Unit tests for pure-NumPy in-memory PCM decoding and speech DSP."""
 
 from __future__ import annotations
-
-from pathlib import Path
-import wave
 
 import numpy as np
 import pytest
 
+from helpers import audio_dsp
 from helpers.audio_dsp import (
     TARGET_SAMPLE_RATE,
     decode_pcm16_bytes,
     highpass_filter,
-    load_and_preprocess_wav,
-    load_wav_pcm16,
     normalize_speech,
+    preprocess_audio,
 )
-
-
-def _write_pcm16_wav(
-    path: Path,
-    samples: np.ndarray,
-    *,
-    channels: int = 1,
-    sample_rate: int = TARGET_SAMPLE_RATE,
-) -> bytes:
-    int16 = np.clip(np.round(samples * 32767.0), -32768, 32767).astype("<i2")
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(channels)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(int16.tobytes())
-    return path.read_bytes()
 
 
 def test_decode_pcm16_mono_and_partial_frame_safety():
@@ -98,35 +79,29 @@ def test_normalize_speech_gates_silence_and_lifts_quiet_speech_without_clipping(
     assert float(np.max(np.abs(lifted))) <= 0.95 + 1e-5
 
 
-def test_load_wav_preserves_sample_rate_and_does_not_mutate_disk_file(tmp_path):
-    t = np.arange(16_000, dtype=np.float32) / 16_000.0
-    signal = 0.15 * np.sin(2.0 * np.pi * 500.0 * t)
-    wav_path = tmp_path / "sample_16k.wav"
-    original_bytes = _write_pcm16_wav(wav_path, signal, channels=1, sample_rate=16_000)
-
-    mono, rate = load_wav_pcm16(wav_path)
-    assert rate == TARGET_SAMPLE_RATE
-    assert mono.shape == (TARGET_SAMPLE_RATE,)
-
-    processed, processed_rate = load_and_preprocess_wav(wav_path)
-    assert processed_rate == TARGET_SAMPLE_RATE
+def test_preprocess_audio_cleans_mono_and_stereo_arrays_in_memory():
+    t = np.arange(TARGET_SAMPLE_RATE, dtype=np.float32) / float(TARGET_SAMPLE_RATE)
+    signal = 0.25 + 0.04 * np.sin(2.0 * np.pi * 500.0 * t)
+    processed = preprocess_audio(signal, sample_rate=TARGET_SAMPLE_RATE)
     assert processed.shape == (TARGET_SAMPLE_RATE,)
     assert processed.dtype == np.float32
-    assert wav_path.read_bytes() == original_bytes
+    assert abs(float(np.mean(processed))) < 1e-3
+
+    # 2D unbalanced stereo array selects active channel without -6 dB drop.
+    stereo = np.column_stack([0.2 * np.sin(2.0 * np.pi * 500.0 * t), np.zeros_like(t)])
+    stereo_out = preprocess_audio(stereo, sample_rate=TARGET_SAMPLE_RATE)
+    assert stereo_out.shape == (TARGET_SAMPLE_RATE,)
+    assert float(np.max(np.abs(stereo_out))) > 0.15
 
 
-def test_load_wav_rejects_non_16bit_pcm(tmp_path):
-    wav_path = tmp_path / "sample_8bit.wav"
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(1)
-        wf.setframerate(TARGET_SAMPLE_RATE)
-        wf.writeframes(b"\x80" * 160)
+def test_preprocess_audio_handles_empty_and_rejects_invalid_sample_rate():
+    empty = preprocess_audio(np.zeros(0, dtype=np.float32), sample_rate=TARGET_SAMPLE_RATE)
+    assert empty.size == 0
+    assert empty.dtype == np.float32
 
-    with pytest.raises(ValueError, match="16-bit PCM"):
-        load_wav_pcm16(wav_path)
+    with pytest.raises(ValueError, match="Invalid sample rate"):
+        preprocess_audio(np.zeros(16, dtype=np.float32), sample_rate=0)
 
-
-def test_load_wav_missing_file_raises_file_not_found(tmp_path):
-    with pytest.raises(FileNotFoundError):
-        load_and_preprocess_wav(tmp_path / "does_not_exist.wav")
+    # WAV file I/O helpers are removed so speech audio never touches disk.
+    assert not hasattr(audio_dsp, "load_wav_pcm16")
+    assert not hasattr(audio_dsp, "load_and_preprocess_wav")

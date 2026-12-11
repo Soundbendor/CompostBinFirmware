@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import json
 import logging
 import os
@@ -234,8 +235,7 @@ class RequestHandler:
 
         endpoint = self.endpoint + "/api/scan"
 
-        # Get current timestamp
-        # Create file names for colorImage, depthImage, heatmapImage, topologyMap, and voiceRecording
+        # Create file names for colorImage, depthImage, heatmapImage, and topologyMap
 
         basenames = {k: os.path.basename(v) for k, v in fileNames.items()}
         headers = {
@@ -248,7 +248,6 @@ class RequestHandler:
             "depthImage": str(basenames["depthImage"]),
             "heatmapImage": str(basenames["heatmapImage"]),
             "topologyMap": str(basenames["topologyMap"]),
-            "voiceRecording": str(basenames["voiceRecording"]),
             "total_weight": float(data["NAU7802"]["data"]["weight"]),
             "weight_delta": float(data["NAU7802"]["data"]["weight_delta"]),
             "temperature": float(data["BME688"]["data"]["temperature(c)"]),
@@ -269,34 +268,37 @@ class RequestHandler:
             "depthImage",
             "heatmapImage",
             "topologyMap",
-            "voiceRecording",
         ]
-        files = [("files", open(fileNames[k], "rb")) for k in file_keys]
 
-        with httpx.Client(headers=headers, timeout=60, verify=False) as client:
-            try:
-                response = client.post(
-                    endpoint,
-                    files=files,
-                    data=data,
-                )
-            except Exception as e:
-                logging.error(f"Exception occurred while sending API request: {e}")
-                return (False, -1, str(e))
+        with ExitStack() as stack:
+            files = [
+                ("files", stack.enter_context(open(fileNames[k], "rb")))
+                for k in file_keys
+            ]
+            with httpx.Client(headers=headers, timeout=60, verify=False) as client:
+                try:
+                    response = client.post(
+                        endpoint,
+                        files=files,
+                        data=data,
+                    )
+                except Exception as e:
+                    logging.error(f"Exception occurred while sending API request: {e}")
+                    return (False, -1, str(e))
 
-            try:
-                response_json = response.json()
-            except ValueError:
-                response_json = {}
+                try:
+                    response_json = response.json()
+                except ValueError:
+                    response_json = {}
 
-            if isinstance(response_json, dict) and response_json.get("status") is True:
-                logging.info("Data successfully uploaded!")
-                return (True, response.status_code, response.text)
-            else:
-                logging.error(
-                    "Failed to upload data to API (HTTP %s).", response.status_code
-                )
-                return (False, response.status_code, response.text)
+                if isinstance(response_json, dict) and response_json.get("status") is True:
+                    logging.info("Data successfully uploaded!")
+                    return (True, response.status_code, response.text)
+                else:
+                    logging.error(
+                        "Failed to upload data to API (HTTP %s).", response.status_code
+                    )
+                    return (False, response.status_code, response.text)
 
     """
     Get the serial number of this specific raspberry Pi by querying /proc/cpuinfo
