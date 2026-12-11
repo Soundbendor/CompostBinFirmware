@@ -293,3 +293,75 @@ def test_collect_data_does_not_dispatch_pretranscription_on_camera_error(tmp_pat
 
     assert ok is False
     assert controller.pretranscribeQueue.empty()
+
+
+def test_collect_data_turns_off_white_camera_leds_before_audio_recording_finishes():
+    module = _load_main_controller_module()
+    controller, sound_queue, realsense_child, mlx_child = _build_controller(
+        module, auto_ack_camera_ready=True
+    )
+
+    # Keep SoundController.RECORD active for 2 poll iterations while cameras finish immediately.
+    original_set_event = controller.manager.setEvent
+    record_polls_remaining = [2]
+
+    def delayed_record_set_event(name: str):
+        original_set_event(name)
+        if name == "SoundController.RECORD":
+            controller.manager._active_events.add("SoundController.RECORD")
+
+    original_get_event = controller.manager.getEvent
+    events_seen_while_recording: list[str] = []
+
+    def tracking_get_event(name: str) -> bool:
+        if name == "SoundController.RECORD" and record_polls_remaining[0] > 0:
+            if "LEDDriver.PROCESSING" in controller.manager.events_set:
+                events_seen_while_recording.append("LEDDriver.PROCESSING")
+            record_polls_remaining[0] -= 1
+            if record_polls_remaining[0] == 0:
+                controller.manager._active_events.discard("SoundController.RECORD")
+            return True
+        return original_get_event(name)
+
+    controller.manager.setEvent = delayed_record_set_event
+    controller.manager.getEvent = tracking_get_event
+
+    sound_queue.put({"audio": np.zeros(0, dtype=np.float32), "sample_rate": 16000})
+    realsense_child.send(
+        {
+            "topologyMap": "../data/depth.ply",
+            "depthImage": "../data/depth.jpg",
+            "colorImage": "../data/color.jpg",
+        }
+    )
+    mlx_child.send({"heatmapImage": "../data/heat.jpg"})
+
+    with patch.object(module.time, "sleep"):
+        ok = controller.collectData()
+
+    assert ok is True
+    assert "LEDDriver.PROCESSING" in events_seen_while_recording
+    # LEDDriver.PROCESSING should only be set once per scan.
+    assert controller.manager.events_set.count("LEDDriver.PROCESSING") == 1
+
+
+def test_sigusr1_flag_triggers_collect_data_in_handle_callbacks():
+    module = _load_main_controller_module()
+    controller, _, _, _ = _build_controller(module, auto_ack_camera_ready=True)
+    controller.is_initialized = True
+    controller.isMuted = True
+    controller._manual_scan_requested = False
+    controller.manager._data["BluetoothDriver"] = {
+        "data": {"muted": Value("i", 1)}
+    }
+
+    collect_calls: list[bool] = []
+    controller.collectData = lambda: collect_calls.append(True) or True
+
+    controller._handleSigusr1(None, None)
+    assert controller._manual_scan_requested is True
+
+    controller.handleCallbacks()
+    assert collect_calls == [True]
+    assert controller._manual_scan_requested is False
+    assert controller.startingWeight == 125.0

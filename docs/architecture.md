@@ -81,6 +81,7 @@ Reporting runs on its own worker thread inside `BalenaTagReporter`, is created d
 - `BALENA_API_URL`, `BALENA_API_KEY`, and `BALENA_DEVICE_UUID` configure calibration tag reporting. All three must be present; otherwise reporting is disabled with one warning. `BALENA_API_KEY` is a secret and must be injected from the fleet, never committed. `BALENA_API_URL` accepts either a full API address or a bare host.
 - `CalibrationDetails.json` supplies the NAU7802 calibration factor.
 - `/firmware/data/bme688_state.txt` stores BME688/BSEC calibration state (protected from `DebugService` cache clearing). Calibration completions, 6-hour periodic checkpoints (once calibrated and `iaq_accuracy >= 2`), and clean-shutdown checkpoints are flushed with `fsync` to a temporary file in the same directory and moved into place atomically, so a failed write leaves the previous valid curve readable.
+- `/firmware/data/calibration/realsense_extrinsics.json` stores the RealSense D401 rigid $SE(3)$ floor-leveling transform written atomically by `Realsense.TARE_EXTRINSICS` or `src/tools/realsense_diag.py --save` (protected from `DebugService` cache clearing, with optional `REALSENSE_EXTRINSICS_BACKUP` OpenBalena tag backup/recovery).
 - `BME688_TEMP_OFFSET` optionally configures an enclosure self-heating offset (°C, default `0.0`) passed to BSEC via `set_temp_offset()`.
 - `/firmware/data/config.json` stores the muted preference.
 - `/firmware/data/queue.db` (SQLite WAL mode) stores the offline scan queue and dead-lettered records.

@@ -27,8 +27,16 @@ import httpx
 CREDENTIALS_FILENAME = "api_credentials.json"
 LOCK_FILENAME = "api_credentials.lock"
 BME688_STATE_FILENAME = "bme688_state.txt"
+CALIBRATION_DIRNAME = "calibration"
+REALSENSE_EXTRINSICS_RELPATH = "calibration/realsense_extrinsics.json"
 PROTECTED_DATA_FILES = frozenset(
-    {CREDENTIALS_FILENAME, LOCK_FILENAME, BME688_STATE_FILENAME}
+    {
+        CREDENTIALS_FILENAME,
+        LOCK_FILENAME,
+        BME688_STATE_FILENAME,
+        CALIBRATION_DIRNAME,
+        REALSENSE_EXTRINSICS_RELPATH,
+    }
 )
 
 ENROLL_PATH = "/api/auth/enroll"
