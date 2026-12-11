@@ -26,6 +26,14 @@ class I2CBusLock(AbstractContextManager["I2CBusLock"]):
         self._thread_lock = threading.Lock()
         self._fd: int | None = None
 
+    def __getstate__(self) -> dict[str, str]:
+        return {"lock_path": self.lock_path}
+
+    def __setstate__(self, state: dict[str, str]) -> None:
+        self.lock_path = state["lock_path"]
+        self._thread_lock = threading.Lock()
+        self._fd = None
+
     def __enter__(self) -> I2CBusLock:
         self._thread_lock.acquire()
         fd: int | None = None

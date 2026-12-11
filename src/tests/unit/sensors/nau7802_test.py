@@ -8,6 +8,7 @@ import io
 import json
 from multiprocessing import Value
 from pathlib import Path
+import pickle
 from types import SimpleNamespace
 
 import pytest
@@ -321,6 +322,15 @@ def test_i2c_bus_lock_context_manager(tmp_path):
     lock_path = tmp_path / "i2c1.lock"
     lock = I2CBusLock(str(lock_path))
     with lock:
+        assert lock_path.exists()
+
+
+def test_i2c_bus_lock_pickle_roundtrip(tmp_path):
+    lock_path = tmp_path / "i2c1.lock"
+    lock = I2CBusLock(str(lock_path))
+    restored = pickle.loads(pickle.dumps(lock))
+    assert restored.lock_path == str(lock_path)
+    with restored:
         assert lock_path.exists()
 
 
