@@ -23,7 +23,7 @@ from bluez_peripheral.gatt.characteristic import characteristic
 from bluez_peripheral.gatt.service import Service, ServiceCollection
 from bluez_peripheral.util import Adapter, get_message_bus
 
-from drivers.DeviceKeyManager import PROTECTED_DATA_FILES
+from drivers.DeviceKeyManager import PROTECTED_DATA_DIRS, PROTECTED_DATA_FILES
 from drivers.DriverBase import DriverBase
 from helpers import RequestHandler
 
@@ -366,7 +366,7 @@ class BluetoothDriver(DriverBase):
             try:
                 filesInDir = os.listdir("../data")
                 for file in filesInDir:
-                    if file in PROTECTED_DATA_FILES:
+                    if file in PROTECTED_DATA_FILES or file in PROTECTED_DATA_DIRS:
                         continue
                     file_path = os.path.join("../data", file)
                     if os.path.isfile(file_path):

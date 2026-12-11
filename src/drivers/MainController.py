@@ -32,6 +32,10 @@ from helpers.audio_dsp import TARGET_SAMPLE_RATE
 _PLACEHOLDER_SERIALS = frozenset({"", "0000000000000000", "ERROR000000000"})
 CAMERA_LED_READY_TIMEOUT_SECONDS = 1.0
 CAMERA_LED_READY_POLL_SECONDS = 0.02
+LOAD_CELL_SETTLE_TIMEOUT_SECONDS = 8.0
+LOAD_CELL_MIN_SETTLE_WAIT_SECONDS = 1.5
+LOAD_CELL_SETTLE_POLL_SECONDS = 0.1
+LOAD_CELL_LEGACY_DEBOUNCE_SECONDS = 6
 REQUIRED_REALSENSE_KEYS = frozenset({"topologyMap", "depthImage", "colorImage"})
 REQUIRED_MLX_KEYS = frozenset({"heatmapImage"})
 
@@ -139,12 +143,11 @@ class MainController:
             )
             self.manager.setEvent("BME688.CALIBRATE")
 
-        # First-time setup weight
-        self.initialWeight = self.manager.getData()["NAU7802"]["data"]["weight"].value
-        self.startingWeight = (
-            self.manager.getData()["NAU7802"]["data"]["weight"].value
-            - self.initialWeight
-        )
+        # Snapshot initial bin weight without boot-taring so existing compost mass is preserved.
+        initial_weight = self._snapshotWeight()
+        self.initialWeight = initial_weight
+        self.startingWeight = initial_weight
+        self._lastCapturedWeight = initial_weight
         self.is_initialized = True
 
     """
@@ -190,26 +193,9 @@ class MainController:
             while self.manager.getEvent("SoundController.CONNECTED_TO_WIFI"):
                 time.sleep(0.1)
 
-        hadToWaitForClose = False
-        # Check if the lid is open before taring and if so then yell at the user
-        while self.manager.getData()["LidSwitch"]["data"]["Lid_State"].value == 1:
-            hadToWaitForClose = True
-            self.manager.setEvent("SoundController.CLOSE_LID_TO_TARE")
-            while self.manager.getEvent("SoundController.CLOSE_LID_TO_TARE"):
-                time.sleep(0.1)
-            time.sleep(1)
-
-        # If we did have to wait for the lid to close we need to just wait a while before we tare
-        if hadToWaitForClose:
-            time.sleep(6)
-
-        self.manager.clearEvent("LidSwitch.LID_CLOSED")
-
-        # Set a lid tare event
-        self.manager.setEvent("NAU7802.TARE")
-        while self.manager.getEvent("NAU7802.TARE"):
-            time.sleep(1.0)
-
+        # Do not tare the scale on boot/OTA restart; per-device zero_offset is
+        # persisted in /firmware/data/calibration/nau7802.json so existing compost
+        # weight survives reboots.
         self.manager.clearAllEvents()
 
     """
@@ -221,12 +207,11 @@ class MainController:
         if self.manager.getEvent("LidSwitch.LID_CLOSED") and self.is_initialized:
             print("Lid closed event")
             time.sleep(0.25)
-            self.collectData()
-
-            # After the last sample is done being collected we want to get the current weight
-            self.startingWeight = self.manager.getData()["NAU7802"]["data"][
-                "weight"
-            ].value
+            captured = self.collectData()
+            if captured:
+                self.startingWeight = getattr(
+                    self, "_lastCapturedWeight", self._snapshotWeight()
+                )
             self.manager.clearEvent("LidSwitch.LID_CLOSED")
 
         # If at any point we have lost our WiFi connection we want to tell the user that
@@ -282,6 +267,43 @@ class MainController:
                 return False
             time.sleep(CAMERA_LED_READY_POLL_SECONDS)
         return True
+
+    def _snapshotWeight(self) -> float:
+        data = self.manager.getData()
+        return float(data["NAU7802"]["data"]["weight"].value)
+
+    def _waitForSettledWeight(self, timeout_s: float | None = None) -> float:
+        """Wait for the load cell rolling window to settle and return one atomic snapshot."""
+        nau_data = self.manager.getData()["NAU7802"]["data"]
+        settled_flag = nau_data.get("settled")
+        if settled_flag is None:
+            time.sleep(LOAD_CELL_LEGACY_DEBOUNCE_SECONDS)
+            return float(nau_data["weight"].value)
+
+        budget = (
+            LOAD_CELL_SETTLE_TIMEOUT_SECONDS
+            if timeout_s is None
+            else max(0.0, float(timeout_s))
+        )
+        start = time.monotonic()
+        min_wait_deadline = start + min(LOAD_CELL_MIN_SETTLE_WAIT_SECONDS, budget)
+        deadline = start + budget
+
+        while True:
+            now = time.monotonic()
+            if now >= min_wait_deadline and bool(settled_flag.value):
+                break
+            if now >= deadline:
+                stddev_val = nau_data.get("weight_stddev")
+                logging.warning(
+                    "NAU7802 did not settle within %.1fs (stddev=%s g); using latest filtered weight",
+                    budget,
+                    f"{stddev_val.value:.2f}" if stddev_val is not None else "unknown",
+                )
+                break
+            time.sleep(LOAD_CELL_SETTLE_POLL_SECONDS)
+
+        return float(nau_data["weight"].value)
 
     def _cleanupPartialCaptureFiles(self, *result_dicts) -> None:
         for result in result_dicts:
@@ -368,13 +390,18 @@ class MainController:
 
         self.manager.setEvent("SoundController.STOP_RECORDING")
 
-        # Wait for debounce time for load cell
-        time.sleep(6)
+        # Wait for load-cell settling and derive weight, weight_delta, and the
+        # next startingWeight from a single atomic snapshot.
+        current_weight = self._waitForSettledWeight()
+        weight_delta = current_weight - self.startingWeight
         data = self.manager.getData()
-        data["NAU7802"]["data"]["weight_delta"].value = (
-            data["NAU7802"]["data"]["weight"].value - self.startingWeight
-        )
-        self.publisherQueue.put((uid, fileNames, self.manager.getJSON(), None))
+        data["NAU7802"]["data"]["weight_delta"].value = weight_delta
+
+        payload = self.manager.getJSON()
+        payload["NAU7802"]["data"]["weight"] = current_weight
+        payload["NAU7802"]["data"]["weight_delta"] = weight_delta
+        self._lastCapturedWeight = current_weight
+        self.publisherQueue.put((uid, fileNames, payload, None))
         return True
 
     def _createSerialReporter(self) -> BalenaTagReporter | None:

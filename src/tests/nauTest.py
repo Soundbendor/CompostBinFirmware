@@ -2,19 +2,23 @@
 from time import sleep
 import os
 
-
 from helpers import Logging, CalibrationLoader
 from drivers.DriverManager import DriverManager
 from drivers.sensors.NAU7802 import NAU7802
 
 if __name__ == "__main__":
-    # Change our current working directory to this file so our relative paths still work no matter where this file was called from
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
     logger = Logging()
     calibration = CalibrationLoader("../CalibrationDetails.json")
-    manager = DriverManager(NAU7802(calibration.get("NAU7802_CALIBRATION_FACTOR")))
-    
+    manager = DriverManager(
+        NAU7802(
+            calibration.get("NAU7802_CALIBRATION_FACTOR"),
+            data_dir="../../data",
+            fallback_file="../CalibrationDetails.json",
+        )
+    )
+
     while True:
         try:
             print(manager.getJSON())

@@ -15,7 +15,6 @@ def _load_main_controller_module():
         "bme68xConstants": ModuleType("bme68xConstants"),
         "bsecConstants": ModuleType("bsecConstants"),
         "pyrealsense2": ModuleType("pyrealsense2"),
-        "PyNAU7802": ModuleType("PyNAU7802"),
     }
     stubs["bme68x"].BME68X = object
     stubs["bme68xConstants"].BME68X_ENABLE = 1
@@ -293,3 +292,75 @@ def test_collect_data_does_not_dispatch_pretranscription_on_camera_error(tmp_pat
 
     assert ok is False
     assert controller.pretranscribeQueue.empty()
+
+
+def test_initial_setup_does_not_tare_on_boot():
+    module = _load_main_controller_module()
+    controller, _, _, _ = _build_controller(module, auto_ack_camera_ready=True)
+    controller.isMuted = True
+    controller.isBootFromUpdate = False
+    controller.wifiManager = type(
+        "FakeWifi", (), {"checkConnection": lambda self: {"internet_access": True}}
+    )()
+
+    cleared_all = []
+    controller.manager.clearAllEvents = lambda: cleared_all.append(True)
+
+    with patch.object(module.time, "sleep"):
+        controller.initialSetup()
+
+    assert "NAU7802.TARE" not in controller.manager.events_set
+    assert cleared_all == [True]
+
+
+def test_collect_data_waits_for_settled_flag_and_uses_single_atomic_snapshot():
+    module = _load_main_controller_module()
+    controller, sound_queue, realsense_child, mlx_child = _build_controller(
+        module, auto_ack_camera_ready=True
+    )
+    controller.manager._data["NAU7802"]["data"]["settled"] = Value("i", 0)
+    controller.manager._data["NAU7802"]["data"]["weight_stddev"] = Value("d", 0.4)
+
+    sound_queue.put({"audio": np.zeros(0, dtype=np.float32), "sample_rate": 16000})
+    realsense_child.send(
+        {
+            "topologyMap": "../data/depth.ply",
+            "depthImage": "../data/depth.jpg",
+            "colorImage": "../data/color.jpg",
+        }
+    )
+    mlx_child.send({"heatmapImage": "../data/heat.jpg"})
+
+    now = [0.0]
+
+    def fake_monotonic():
+        return now[0]
+
+    def fake_sleep(seconds):
+        now[0] += seconds
+        if now[0] >= 1.5:
+            controller.manager._data["NAU7802"]["data"]["weight"].value = 180.0
+            controller.manager._data["NAU7802"]["data"]["settled"].value = 1
+
+    # Simulate concurrent weight mutation right inside getJSON() after snapshot
+    orig_get_json = controller.manager.getJSON
+
+    def mutating_get_json():
+        controller.manager._data["NAU7802"]["data"]["weight"].value = 999.0
+        return orig_get_json()
+
+    controller.manager.getJSON = mutating_get_json
+
+    with (
+        patch.object(module.time, "monotonic", side_effect=fake_monotonic),
+        patch.object(module.time, "sleep", side_effect=fake_sleep),
+    ):
+        ok = controller.collectData()
+
+    assert ok is True
+    assert now[0] < module.LOAD_CELL_SETTLE_TIMEOUT_SECONDS
+    _, _, payload_json, _ = controller.publisherQueue.get(timeout=1.0)
+    # Single atomic snapshot preserved despite mid-getJSON mutation
+    assert payload_json["NAU7802"]["data"]["weight"] == 180.0
+    assert payload_json["NAU7802"]["data"]["weight_delta"] == 80.0
+    assert controller._lastCapturedWeight == 180.0

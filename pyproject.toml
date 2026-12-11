@@ -17,8 +17,7 @@ dependencies = [
     "onnxruntime==1.30.0",
     "pillow>=12.2.0",
     "pyaudio>=0.2.14",
-    "pynau7802>=0.2.2",
-    "smbus2>=0.4.3",
+    "smbus2>=0.6.1",
 ]
 
 [project.optional-dependencies]
@@ -30,9 +29,6 @@ pi = [
 dev = [
     "pytest>=8.4.2",
 ]
-
-[tool.uv]
-override-dependencies = ["smbus2==0.6.1"]
 
 # [tool.setuptools.package-data]
 # pyrealsense2 = ["dependencies/realsense/*.so"]

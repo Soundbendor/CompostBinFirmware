@@ -4,11 +4,13 @@ Will Richards, Oregon State University, 2023
 Abstraction layer for the MLX90640
 """
 
+from contextlib import AbstractContextManager
 import logging
 import math
 from multiprocessing import Event
 import os
 from time import gmtime, sleep, strftime, time
+from typing import Any
 
 import adafruit_mlx90640
 import board
@@ -17,6 +19,7 @@ import numpy as np
 from PIL import Image
 
 from drivers.DriverBase import DriverBase
+from helpers.i2c_lock import DEFAULT_I2C_LOCK_PATH, I2CBusLock
 
 FRAME_WIDTH = 32
 FRAME_HEIGHT = 24
@@ -77,10 +80,19 @@ class MLX90640(DriverBase):
     Construct a new instance of the camera
     """
 
-    def __init__(self, controllerPipe):
+    def __init__(
+        self,
+        controllerPipe,
+        *,
+        i2c_lock: AbstractContextManager[Any] | None = None,
+        lock_path: str = DEFAULT_I2C_LOCK_PATH,
+    ):
         super().__init__("MLX90640")
         self.loopTime = 0.05
         self.controllerConnection = controllerPipe
+        self._i2c_lock = (
+            i2c_lock if i2c_lock is not None else I2CBusLock(lock_path)
+        )
         self.MIN_TEMP = 10.0
         self.MAX_TEMP = 50.0
         self.COLORDEPTH = 1000
@@ -104,9 +116,10 @@ class MLX90640(DriverBase):
     def initialize(self):
         i2c = None
         try:
-            i2c = busio.I2C(board.SCL, board.SDA, frequency=I2C_FREQUENCY)
-            mlx = adafruit_mlx90640.MLX90640(i2c)
-            mlx.refresh_rate = adafruit_mlx90640.RefreshRate.REFRESH_2_HZ
+            with self._i2c_lock:
+                i2c = busio.I2C(board.SCL, board.SDA, frequency=I2C_FREQUENCY)
+                mlx = adafruit_mlx90640.MLX90640(i2c)
+                mlx.refresh_rate = adafruit_mlx90640.RefreshRate.REFRESH_2_HZ
         except (ValueError, RuntimeError, OSError) as exc:
             logging.error("Failed to initialize MLX90640: %s", exc)
             if i2c is not None:
@@ -130,7 +143,8 @@ class MLX90640(DriverBase):
         for attempt in range(1, MAX_CAPTURE_ATTEMPTS + 1):
             frame = np.full(FRAME_PIXELS, np.nan, dtype=np.float64)
             try:
-                self.mlx.getFrame(frame)
+                with self._i2c_lock:
+                    self.mlx.getFrame(frame)
                 cleaned, invalid_count = sanitize_frame(frame)
                 if invalid_count > MAX_INTERPOLATED_PIXELS:
                     raise RuntimeError(

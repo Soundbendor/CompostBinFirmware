@@ -36,6 +36,17 @@ The guarded component names map to existing scripts:
 
 Calibration, forced LED, and live request scripts are intentionally not exposed through `make hil`; run them only under a separately reviewed procedure.
 
+### Guided NAU7802 Bench Calibration
+
+On a physical Raspberry Pi 5 with the production firmware stopped and a certified 2–5 kg reference mass on hand:
+
+```bash
+PYTHONPATH=src .venv/bin/python src/tools/calibrate_load_cell.py \
+  --data-dir data --mass-g 2000 --gain 64 --ldo 3.0 --sps 10
+```
+
+To update only the empty-bin `zero_offset` while keeping the existing span `calibration_factor`, run with `--tare-only`. See [load_cell_migration.md](../plans/load_cell_migration.md) for the full 50-bin OIML C2 SOP and OpenBalena backup env-var instructions.
+
 ## Execute one check
 
 ```bash
