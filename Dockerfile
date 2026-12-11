@@ -1,12 +1,14 @@
 # syntax=docker/dockerfile:1.7
 
-# Stage 1: Download and pre-quantize Whisper small.en to int8 on the host CPU.
-# CTranslate2 model artifacts are architecture-independent, so this avoids QEMU
-# and eliminates duplicate Hugging Face Xet caches from the final image.
+# Stage 1: Download pinned int8 NVIDIA Parakeet-TDT-0.6B-v3 and Silero VAD ONNX
+# artifacts on the host CPU. ONNX models are architecture-independent, so this
+# avoids QEMU and keeps huggingface-hub out of the runtime image.
 FROM --platform=$BUILDPLATFORM ghcr.io/astral-sh/uv:python3.14-bookworm-slim AS model
 
-ARG WHISPER_SOURCE_REPO=openai/whisper-small.en
-ARG WHISPER_SOURCE_REVISION=e8727524f962ee844a7319d92be39ac1bd25655a
+ARG ASR_MODEL_REPO=istupakov/parakeet-tdt-0.6b-v3-onnx
+ARG ASR_MODEL_REVISION=8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce
+ARG VAD_MODEL_REPO=istupakov/silero-vad-onnx
+ARG VAD_MODEL_REVISION=97001b57f56c1d04527594beeeafa6f5f21466dc
 
 ENV HF_HUB_DISABLE_XET=1 \
     UV_LINK_MODE=copy \
@@ -16,67 +18,85 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cache/huggingface \
     uv venv /tmp/model-venv \
     && uv pip install --python /tmp/model-venv/bin/python \
-        --index-url https://download.pytorch.org/whl/cpu \
-        torch \
-    && uv pip install --python /tmp/model-venv/bin/python \
-        ctranslate2==4.8.2 \
         huggingface-hub \
-        safetensors \
-        transformers \
-    && WHISPER_SOURCE_REPO="${WHISPER_SOURCE_REPO}" \
-       WHISPER_SOURCE_REVISION="${WHISPER_SOURCE_REVISION}" \
-       /tmp/model-venv/bin/python - <<'PY' && rm -rf /tmp/model-venv /tmp/whisper-src
+    && ASR_MODEL_REPO="${ASR_MODEL_REPO}" \
+       ASR_MODEL_REVISION="${ASR_MODEL_REVISION}" \
+       VAD_MODEL_REPO="${VAD_MODEL_REPO}" \
+       VAD_MODEL_REVISION="${VAD_MODEL_REVISION}" \
+       /tmp/model-venv/bin/python - <<'PY' && rm -rf /tmp/model-venv
+import json
 import os
 import shutil
 from pathlib import Path
 
-from ctranslate2.converters import TransformersConverter
 from huggingface_hub import snapshot_download
-from transformers import AutoTokenizer
 
-src_dir = Path("/tmp/whisper-src")
-out_dir = Path("/out/faster-whisper-small.en")
+asr_dir = Path("/out/parakeet-tdt-0.6b-v3")
+vad_dir = Path("/out/silero-vad")
 
 snapshot_download(
-    repo_id=os.environ["WHISPER_SOURCE_REPO"],
-    revision=os.environ["WHISPER_SOURCE_REVISION"],
-    local_dir=str(src_dir),
+    repo_id=os.environ["ASR_MODEL_REPO"],
+    revision=os.environ["ASR_MODEL_REVISION"],
+    local_dir=str(asr_dir),
     allow_patterns=[
-        "*.json",
-        "model.safetensors",
-        "vocab.*",
-        "merges.txt",
+        "config.json",
+        "vocab.txt",
+        "encoder-model.int8.onnx",
+        "decoder_joint-model.int8.onnx",
     ],
 )
 
-if not (src_dir / "tokenizer.json").is_file():
-    AutoTokenizer.from_pretrained(str(src_dir)).save_pretrained(str(src_dir))
-
-copy_files = [
-    name
-    for name in ("tokenizer.json", "preprocessor_config.json")
-    if (src_dir / name).is_file()
-]
-TransformersConverter(str(src_dir), copy_files=copy_files).convert(
-    str(out_dir),
-    quantization="int8",
-    force=True,
+snapshot_download(
+    repo_id=os.environ["VAD_MODEL_REPO"],
+    revision=os.environ["VAD_MODEL_REVISION"],
+    local_dir=str(vad_dir),
+    allow_patterns=[
+        "config.json",
+        "silero_vad.onnx",
+    ],
 )
 
-cache_dir = out_dir / ".cache"
-if cache_dir.exists():
-    shutil.rmtree(cache_dir)
+for directory in (asr_dir, vad_dir):
+    cache_dir = directory / ".cache"
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir)
 
-for required in ("model.bin", "config.json", "tokenizer.json"):
-    if not (out_dir / required).is_file():
-        raise FileNotFoundError(f"Converted model missing required file: {required}")
-if not list(out_dir.glob("vocabulary.*")):
-    raise FileNotFoundError("Converted model missing vocabulary.*")
+for required in (
+    "config.json",
+    "vocab.txt",
+    "encoder-model.int8.onnx",
+    "decoder_joint-model.int8.onnx",
+):
+    if not (asr_dir / required).is_file():
+        raise FileNotFoundError(f"Packaged ASR model missing required file: {required}")
 
-model_size = (out_dir / "model.bin").stat().st_size
-if not (150_000_000 < model_size < 300_000_000):
-    raise RuntimeError(f"Unexpected int8 model.bin size: {model_size} bytes")
-print(f"Packaged int8 Whisper model.bin: {model_size / (1024 * 1024):.1f} MiB")
+for required in ("config.json", "silero_vad.onnx"):
+    if not (vad_dir / required).is_file():
+        raise FileNotFoundError(f"Packaged VAD model missing required file: {required}")
+
+json.loads((asr_dir / "config.json").read_text(encoding="utf-8"))
+json.loads((vad_dir / "config.json").read_text(encoding="utf-8"))
+if (asr_dir / "vocab.txt").stat().st_size == 0:
+    raise RuntimeError("Packaged ASR vocab.txt is empty")
+
+encoder_size = (asr_dir / "encoder-model.int8.onnx").stat().st_size
+if not (500_000_000 < encoder_size < 750_000_000):
+    raise RuntimeError(f"Unexpected int8 encoder size: {encoder_size} bytes")
+
+decoder_size = (asr_dir / "decoder_joint-model.int8.onnx").stat().st_size
+if not (5_000_000 < decoder_size < 50_000_000):
+    raise RuntimeError(f"Unexpected int8 decoder_joint size: {decoder_size} bytes")
+
+vad_size = (vad_dir / "silero_vad.onnx").stat().st_size
+if not (500_000 < vad_size < 10_000_000):
+    raise RuntimeError(f"Unexpected silero_vad.onnx size: {vad_size} bytes")
+
+print(
+    f"Packaged Parakeet-TDT-0.6B-v3 int8: "
+    f"encoder={encoder_size / (1024 * 1024):.1f} MiB, "
+    f"decoder_joint={decoder_size / (1024 * 1024):.1f} MiB, "
+    f"silero_vad={vad_size / (1024 * 1024):.2f} MiB"
+)
 PY
 
 # Stage 2: Build native C libraries (lgpio, BSEC/bme68x) and locked Python venv.
@@ -147,24 +167,29 @@ COPY --from=builder /usr/local/lib/liblgpio.so* /usr/local/lib/
 COPY dependencies/realsense/librealsense2.so.2.57 /usr/local/lib/librealsense2.so.2.57
 RUN ldconfig
 
-# Copy the locked virtual environment and pre-quantized int8 Whisper model.
+# Copy the locked virtual environment and packaged ONNX ASR + Silero VAD models.
 COPY --from=builder /firmware/.venv /firmware/.venv
-ENV WHISPER_MODEL_PATH=/firmware/models/faster-whisper-small.en
-COPY --from=model /out/faster-whisper-small.en /firmware/models/faster-whisper-small.en
+ENV ASR_MODEL_PATH=/firmware/models/parakeet-tdt-0.6b-v3 \
+    VAD_MODEL_PATH=/firmware/models/silero-vad
+COPY --from=model /out/parakeet-tdt-0.6b-v3 /firmware/models/parakeet-tdt-0.6b-v3
+COPY --from=model /out/silero-vad /firmware/models/silero-vad
 
 # Copy runtime audio prompts and application source (without tests).
 COPY media /firmware/media
 COPY src /firmware/src
 RUN rm -rf /firmware/src/tests
 
-# Verify PyAV decoding, native shared libraries, and offline int8 Whisper loading on ARM64.
+# Verify audio DSP decoding, native shared libraries, and offline ONNX ASR + VAD loading on ARM64.
 RUN --mount=type=bind,source=src/tests/smoke/test_audio_decoder.py,target=/tmp/test_audio_decoder.py \
-    /firmware/.venv/bin/python3 /tmp/test_audio_decoder.py \
+    PYTHONPATH=/firmware/src /firmware/.venv/bin/python3 /tmp/test_audio_decoder.py \
     && PYTHONPATH=/firmware/src /firmware/.venv/bin/python3 -c "\
-import ctypes, balena, bluez_peripheral, bme68x, gpiod, httpx, numpy, PIL, pyaudio, pyrealsense2; \
+import ctypes, tempfile, wave, balena, bluez_peripheral, bme68x, gpiod, httpx, numpy, onnx_asr, onnxruntime, PIL, pyaudio, pyrealsense2; \
 ctypes.CDLL('liblgpio.so.1'); \
 from drivers.sensors.AudioTranscriber import AudioTranscriber; \
-AudioTranscriber('/firmware/models/faster-whisper-small.en')"
+t = AudioTranscriber('/firmware/models/parakeet-tdt-0.6b-v3', '/firmware/models/silero-vad'); \
+with tempfile.NamedTemporaryFile(suffix='.wav') as tmp: \
+    w = wave.open(tmp.name, 'wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b'\x00\x00' * 16000); w.close(); \
+    assert t.transcribe(tmp.name) == ''"
 
 COPY entrypoint.sh /firmware/entrypoint.sh
 RUN chmod +x /firmware/entrypoint.sh

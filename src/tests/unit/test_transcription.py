@@ -9,10 +9,20 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import wave
+
+import numpy as np
 
 from drivers.DeviceKeyManager import DeviceKeyManager
-from drivers.sensors.AsyncPublisher import AsyncPublisher
-from drivers.sensors.AudioTranscriber import AudioTranscriber
+from drivers.sensors.AsyncPublisher import AsyncPublisher, DEFAULT_WORKER_NICE
+from drivers.sensors.AudioTranscriber import (
+    AudioTranscriber,
+    DEFAULT_CPU_THREADS,
+    DEFAULT_MODEL_NAME,
+    DEFAULT_VAD_OPTIONS,
+    REQUIRED_MODEL_FILES,
+    REQUIRED_VAD_FILES,
+)
 from drivers.ThreadedDriver import ThreadedDriver
 from helpers import RequestHandler
 from helpers.scan_queue import BackoffConfig
@@ -75,24 +85,71 @@ class RecordingQueue:
         return self._queue.qsize()
 
 
+class FakeSessionOptions:
+    def __init__(self):
+        self.intra_op_num_threads = None
+        self.inter_op_num_threads = None
+        self.graph_optimization_level = None
+
+
+def build_fake_ort():
+    return SimpleNamespace(
+        SessionOptions=FakeSessionOptions,
+        GraphOptimizationLevel=SimpleNamespace(ORT_ENABLE_ALL="ORT_ENABLE_ALL"),
+    )
+
+
 class UnpicklableModel:
     def __init__(self, *args, **kwargs):
         self.pid = os.getpid()
+
+    def with_vad(self, vad, **kwargs):
+        self.vad = vad
+        return self
 
     def __getstate__(self):
         raise TypeError("A native model must not cross a process boundary")
 
 
-def create_fake_model_files(directory):
-    for filename in ("model.bin", "config.json", "tokenizer.json"):
-        (Path(directory) / filename).write_bytes(b"synthetic model fixture")
+def create_fake_model_files(root_dir):
+    root = Path(root_dir)
+    model_dir = root / "asr"
+    vad_dir = root / "vad"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    vad_dir.mkdir(parents=True, exist_ok=True)
+    for filename in REQUIRED_MODEL_FILES:
+        (model_dir / filename).write_bytes(b"synthetic model fixture")
+    for filename in REQUIRED_VAD_FILES:
+        (vad_dir / filename).write_bytes(b"synthetic vad fixture")
+    return str(model_dir), str(vad_dir)
 
 
-def initialize_in_child(publisher, model_dir, result):
-    with patch.dict(os.environ, {"WHISPER_MODEL_PATH": model_dir}):
+def write_synthetic_wav(path, *, duration_s=0.1, freq_hz=440.0, amplitude=0.2):
+    n = int(round(16000 * duration_s))
+    if n == 0:
+        samples = np.zeros(0, dtype="<i2")
+    else:
+        t = np.arange(n, dtype=np.float32) / 16000.0
+        samples = np.round(amplitude * np.sin(2.0 * np.pi * freq_hz * t) * 32767.0).astype("<i2")
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(samples.tobytes())
+    return str(path)
+
+
+def initialize_in_child(publisher, model_dir, vad_dir, result):
+    fake_onnx_asr = SimpleNamespace(
+        load_model=lambda *args, **kwargs: UnpicklableModel(*args, **kwargs),
+        load_vad=lambda *args, **kwargs: SimpleNamespace(kind="silero"),
+    )
+    with patch.dict(
+        os.environ, {"ASR_MODEL_PATH": model_dir, "VAD_MODEL_PATH": vad_dir}
+    ):
         with patch.dict(
             "sys.modules",
-            {"faster_whisper": SimpleNamespace(WhisperModel=UnpicklableModel)},
+            {"onnx_asr": fake_onnx_asr, "onnxruntime": build_fake_ort()},
         ):
             publisher.initialize()
             try:
@@ -105,52 +162,128 @@ class AudioTranscriberTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        create_fake_model_files(self.temp.name)
-        self.factory = Mock()
+        self.model_dir, self.vad_dir = create_fake_model_files(self.temp.name)
+        self.vad_model = Mock(name="vad_attached_model")
+        self.base_model = Mock(name="base_model")
+        self.base_model.with_vad.return_value = self.vad_model
+        self.load_model = Mock(return_value=self.base_model)
+        self.load_vad = Mock(return_value=SimpleNamespace(kind="silero"))
+        self.fake_ort = build_fake_ort()
         patcher = patch.dict(
             "sys.modules",
-            {"faster_whisper": SimpleNamespace(WhisperModel=self.factory)},
+            {
+                "onnx_asr": SimpleNamespace(
+                    load_model=self.load_model,
+                    load_vad=self.load_vad,
+                ),
+                "onnxruntime": self.fake_ort,
+            },
         )
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_loads_only_a_local_cpu_model(self):
-        with patch.dict(os.environ, {"WHISPER_CPU_THREADS": "1"}):
-            AudioTranscriber(self.temp.name)
-        self.factory.assert_called_once_with(
-            self.temp.name,
-            device="cpu",
-            compute_type="int8",
-            cpu_threads=1,
-            local_files_only=True,
+    def test_loads_only_a_local_cpu_int8_parakeet_model_with_silero_vad(self):
+        with patch.dict(os.environ, {"ASR_CPU_THREADS": "2"}, clear=False):
+            transcriber = AudioTranscriber(self.model_dir, self.vad_dir)
+
+        self.load_model.assert_called_once()
+        args, kwargs = self.load_model.call_args
+        self.assertEqual(args, (DEFAULT_MODEL_NAME,))
+        self.assertEqual(kwargs["path"], self.model_dir)
+        self.assertEqual(kwargs["quantization"], "int8")
+        self.assertEqual(kwargs["providers"], ["CPUExecutionProvider"])
+        self.assertEqual(kwargs["sess_options"].intra_op_num_threads, 2)
+        self.assertEqual(kwargs["sess_options"].inter_op_num_threads, 1)
+        self.assertEqual(
+            kwargs["sess_options"].graph_optimization_level, "ORT_ENABLE_ALL"
         )
+
+        self.load_vad.assert_called_once()
+        vad_args, vad_kwargs = self.load_vad.call_args
+        self.assertEqual(vad_args, ("silero",))
+        self.assertEqual(vad_kwargs["path"], self.vad_dir)
+        self.assertEqual(vad_kwargs["providers"], ["CPUExecutionProvider"])
+        self.assertEqual(vad_kwargs["sess_options"].intra_op_num_threads, 1)
+
+        self.base_model.with_vad.assert_called_once_with(
+            self.load_vad.return_value, **DEFAULT_VAD_OPTIONS
+        )
+        self.assertIs(transcriber.model, self.vad_model)
 
     def test_missing_model_never_falls_back_to_a_download(self):
         with self.assertRaises(FileNotFoundError):
-            AudioTranscriber(str(Path(self.temp.name) / "missing"))
-        self.factory.assert_not_called()
+            AudioTranscriber(str(Path(self.temp.name) / "missing"), self.vad_dir)
+        self.load_model.assert_not_called()
+        self.load_vad.assert_not_called()
 
-    def test_missing_tokenizer_never_falls_back_to_a_download(self):
-        (Path(self.temp.name) / "tokenizer.json").unlink()
+    def test_missing_required_parakeet_file_never_falls_back_to_a_download(self):
+        (Path(self.model_dir) / "vocab.txt").unlink()
         with self.assertRaises(FileNotFoundError):
-            AudioTranscriber(self.temp.name)
-        self.factory.assert_not_called()
+            AudioTranscriber(self.model_dir, self.vad_dir)
+        self.load_model.assert_not_called()
 
-    def test_consumes_segments_and_preserves_the_string_contract(self):
-        model = self.factory.return_value
-        model.transcribe.return_value = (
-            iter([SimpleNamespace(text=" apple"), SimpleNamespace(text=" peel ")]),
-            None,
+    def test_missing_silero_vad_file_never_falls_back_to_a_download(self):
+        (Path(self.vad_dir) / "silero_vad.onnx").unlink()
+        with self.assertRaises(FileNotFoundError):
+            AudioTranscriber(self.model_dir, self.vad_dir)
+        self.load_model.assert_not_called()
+        self.load_vad.assert_not_called()
+
+    def test_deprecated_whisper_env_vars_and_invalid_thread_counts_are_safe(self):
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "ASR_MODEL_PATH": "",
+                    "WHISPER_MODEL_PATH": self.model_dir,
+                    "VAD_MODEL_PATH": self.vad_dir,
+                    "ASR_CPU_THREADS": "",
+                    "WHISPER_CPU_THREADS": "not-a-number",
+                },
+                clear=False,
+            ),
+            self.assertLogs(level="WARNING"),
+        ):
+            transcriber = AudioTranscriber()
+        self.assertEqual(transcriber.cpu_threads, DEFAULT_CPU_THREADS)
+
+    def test_consumes_vad_segments_and_passes_preprocessed_float32_waveform(self):
+        wav_path = write_synthetic_wav(Path(self.temp.name) / "speech.wav")
+        self.vad_model.recognize.return_value = iter(
+            [SimpleNamespace(text=" apple"), SimpleNamespace(text=" peel ")]
         )
-        transcriber = AudioTranscriber(self.temp.name)
-        self.assertEqual(transcriber.transcribe("synthetic.wav"), "apple peel")
-        model.transcribe.assert_called_once_with(
-            "synthetic.wav", language="en", beam_size=5
+        transcriber = AudioTranscriber(self.model_dir, self.vad_dir)
+        self.assertEqual(transcriber.transcribe(wav_path), "apple peel")
+
+        self.vad_model.recognize.assert_called_once()
+        waveform = self.vad_model.recognize.call_args.args[0]
+        self.assertIsInstance(waveform, np.ndarray)
+        self.assertEqual(waveform.dtype, np.float32)
+        self.assertEqual(
+            self.vad_model.recognize.call_args.kwargs, {"sample_rate": 16000}
         )
 
-    def test_silence_returns_an_empty_string(self):
-        self.factory.return_value.transcribe.return_value = (iter([]), None)
-        self.assertEqual(AudioTranscriber(self.temp.name).transcribe("silence.wav"), "")
+    def test_silence_and_empty_wav_return_empty_string(self):
+        wav_path = write_synthetic_wav(
+            Path(self.temp.name) / "silence.wav", amplitude=0.0
+        )
+        self.vad_model.recognize.return_value = iter([])
+        transcriber = AudioTranscriber(self.model_dir, self.vad_dir)
+        self.assertEqual(transcriber.transcribe(wav_path), "")
+
+        empty_wav = write_synthetic_wav(
+            Path(self.temp.name) / "empty.wav", duration_s=0.0
+        )
+        self.vad_model.recognize.reset_mock()
+        self.assertEqual(transcriber.transcribe(empty_wav), "")
+        self.vad_model.recognize.assert_not_called()
+
+    def test_non_vad_string_return_contract(self):
+        wav_path = write_synthetic_wav(Path(self.temp.name) / "plain.wav")
+        self.base_model.recognize.return_value = " coffee grounds "
+        transcriber = AudioTranscriber(self.model_dir, use_vad=False)
+        self.assertEqual(transcriber.transcribe(wav_path), "coffee grounds")
+        self.load_vad.assert_not_called()
 
 
 class PublisherTranscriptionTests(unittest.TestCase):
@@ -158,7 +291,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
-        create_fake_model_files(root)
+        self.model_dir, self.vad_dir = create_fake_model_files(root)
         self.data_dir = root / "data"
         self.data_dir.mkdir()
         (root / "src").mkdir()
@@ -175,6 +308,9 @@ class PublisherTranscriptionTests(unittest.TestCase):
         sleep_patcher = patch("drivers.sensors.AsyncPublisher.sleep")
         sleep_patcher.start()
         self.addCleanup(sleep_patcher.stop)
+        nice_patcher = patch("drivers.sensors.AsyncPublisher.os.nice", return_value=0)
+        self.nice_mock = nice_patcher.start()
+        self.addCleanup(nice_patcher.stop)
 
     def publisher(self, queue=None, **kwargs):
         publisher = AsyncPublisher(queue if queue is not None else Queue(), **kwargs)
@@ -216,7 +352,7 @@ class PublisherTranscriptionTests(unittest.TestCase):
         publisher = self.publisher(queue)
         process = context.Process(
             target=initialize_in_child,
-            args=(publisher, self.temp.name, result),
+            args=(publisher, self.model_dir, self.vad_dir, result),
         )
         process.start()
         try:
@@ -294,12 +430,13 @@ class PublisherTranscriptionTests(unittest.TestCase):
             jitter_fn=lambda _lo, _hi: 1.0,
             queue_poll_timeout=0.0,
         )
-        self.enqueue(publisher)
+        files = self.enqueue(publisher)
+        write_synthetic_wav(files["voiceRecording"])
         publisher.transcriber = AudioTranscriber.__new__(AudioTranscriber)
         publisher.transcriber.model = Mock()
-        publisher.transcriber.model.transcribe.side_effect = [
-            (failed_segments(), None),
-            (iter([SimpleNamespace(text=" apple peel")]), None),
+        publisher.transcriber.model.recognize.side_effect = [
+            failed_segments(),
+            iter([SimpleNamespace(text=" apple peel")]),
         ]
         worker = ThreadedDriver(publisher, publisher.data["AsyncPublisher"]["data"])
         send_request = self.requests.sendAPIRequest
@@ -595,6 +732,87 @@ class PublisherTranscriptionTests(unittest.TestCase):
         clock.advance(4.7)
         publisher.measure()
         self.assertAlmostEqual(rec_queue.get_timeouts[-1], 0.3)
+
+    def test_initialize_lowers_worker_cpu_priority(self):
+        publisher = self.publisher(queue_poll_timeout=0.0)
+        with patch("drivers.sensors.AsyncPublisher.AudioTranscriber"):
+            publisher.initialize()
+        self.assertEqual(
+            [call.args[0] for call in self.nice_mock.call_args_list],
+            [0, DEFAULT_WORKER_NICE],
+        )
+
+    def test_pretranscribe_queue_caches_transcription_before_scan_enqueue(self):
+        pre_queue = Queue()
+        publisher = self.publisher(
+            pretranscribeQueue=pre_queue,
+            queue_poll_timeout=0.0,
+        )
+        publisher.transcriber = Mock()
+        publisher.transcriber.transcribe.return_value = "coffee grounds"
+
+        files = {}
+        for field in (
+            "voiceRecording",
+            "colorImage",
+            "depthImage",
+            "heatmapImage",
+            "topologyMap",
+        ):
+            path = self.data_dir / f"scan-pre-{field}"
+            path.write_bytes(b"synthetic fixture")
+            files[field] = str(path)
+
+        # Simulate MainController dispatching pre-transcription before the 6s sleep.
+        pre_queue.put(("scan-pre", files["voiceRecording"]))
+        publisher.measure()
+        self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
+        self.assertEqual(self.requests.uploads, [])
+
+        # 6 seconds later, the full scan arrives with the same UID -> uploads immediately without re-transcribing.
+        publisher.dataQueue.put(
+            (
+                "scan-pre",
+                files,
+                {"SoundController": {"data": {"TranscribedText": ""}}},
+                False,
+            )
+        )
+        publisher.measure()
+        self.assertEqual(publisher.transcriber.transcribe.call_count, 1)
+        self.assertEqual(len(self.requests.uploads), 1)
+        self.assertEqual(
+            self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
+            "coffee grounds",
+        )
+
+    def test_pretranscribe_error_falls_back_cleanly_to_durable_queue_transcription(self):
+        pre_queue = Queue()
+        publisher = self.publisher(
+            pretranscribeQueue=pre_queue,
+            queue_poll_timeout=0.0,
+        )
+        publisher.transcriber = Mock()
+        publisher.transcriber.transcribe.side_effect = [
+            RuntimeError("transient"),
+            "banana peel",
+        ]
+
+        files = self.enqueue(publisher, "scan-fallback")
+        # Clear dataQueue temporarily so pretranscribe runs first.
+        queued_item = publisher.dataQueue.get_nowait()
+        pre_queue.put(("scan-fallback", files["voiceRecording"]))
+        with self.assertLogs(level="WARNING"):
+            publisher.measure()
+
+        publisher.dataQueue.put(queued_item)
+        publisher.measure()
+        self.assertEqual(publisher.transcriber.transcribe.call_count, 2)
+        self.assertEqual(len(self.requests.uploads), 1)
+        self.assertEqual(
+            self.requests.uploads[0][1]["SoundController"]["data"]["TranscribedText"],
+            "banana peel",
+        )
 
 
 class RequestHandlerStatusCodeAndPayloadTests(unittest.TestCase):

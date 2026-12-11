@@ -19,7 +19,7 @@ class DriverBase:
         self.events = {}
 
         # The rate at which the thread this driver is running in will loop
-        self.loopTime = 0.001
+        self.loopTime = 0.05
         self.initialized = False
 
         # Flag for testing mode. Allows driver to be used without DriverManager

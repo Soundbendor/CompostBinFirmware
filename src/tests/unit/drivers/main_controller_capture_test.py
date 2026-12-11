@@ -84,6 +84,7 @@ def _build_controller(module, *, auto_ack_camera_ready: bool = True):
     controller.manager = FakeManager(auto_ack_camera_ready=auto_ack_camera_ready)
     controller.startingWeight = 100.0
     controller.publisherQueue = Queue()
+    controller.pretranscribeQueue = Queue()
 
     controller.soundControllerConnection, sound_child = Pipe()
     controller.realsenseControllerConenction, realsense_child = Pipe()
@@ -232,3 +233,61 @@ def test_validate_capture_result_checks_type_error_missing_and_invalid_paths():
     assert "missing keys: heatmapImage" == module._validate_capture_result({}, required)
     assert "invalid file paths" in module._validate_capture_result({"heatmapImage": "   "}, required)
     assert "invalid file paths" in module._validate_capture_result({"heatmapImage": None}, required)
+
+
+def test_collect_data_dispatches_pretranscription_before_load_cell_debounce():
+    module = _load_main_controller_module()
+    controller, sound_child, realsense_child, mlx_child = _build_controller(
+        module, auto_ack_camera_ready=True
+    )
+
+    sound_child.send({"voiceRecording": "../data/voice.wav"})
+    realsense_child.send(
+        {
+            "topologyMap": "../data/depth.ply",
+            "depthImage": "../data/depth.jpg",
+            "colorImage": "../data/color.jpg",
+        }
+    )
+    mlx_child.send({"heatmapImage": "../data/heat.jpg"})
+
+    pretranscribe_seen_before_sleep = []
+
+    def fake_sleep(seconds):
+        if seconds == 6:
+            pretranscribe_seen_before_sleep.append(
+                controller.pretranscribeQueue.get(timeout=1.0)
+            )
+
+    with patch.object(module.time, "sleep", side_effect=fake_sleep):
+        ok = controller.collectData()
+
+    assert ok is True
+    assert len(pretranscribe_seen_before_sleep) == 1
+    pre_uid, pre_path = pretranscribe_seen_before_sleep[0]
+    assert pre_path == "../data/voice.wav"
+
+    pub_uid, _, _, _ = controller.publisherQueue.get(timeout=1.0)
+    assert pub_uid == pre_uid
+
+
+def test_collect_data_does_not_dispatch_pretranscription_on_camera_error(tmp_path):
+    module = _load_main_controller_module()
+    controller, sound_child, realsense_child, mlx_child = _build_controller(
+        module, auto_ack_camera_ready=True
+    )
+
+    voice_file = tmp_path / "voice.wav"
+    heat_file = tmp_path / "heat.jpg"
+    voice_file.write_bytes(b"wav")
+    heat_file.write_bytes(b"jpg")
+
+    sound_child.send({"voiceRecording": str(voice_file)})
+    realsense_child.send({"error": "RealSense timeout"})
+    mlx_child.send({"heatmapImage": str(heat_file)})
+
+    with patch.object(module.time, "sleep"):
+        ok = controller.collectData()
+
+    assert ok is False
+    assert controller.pretranscribeQueue.empty()

@@ -34,7 +34,7 @@ class SoundController(DriverBase):
         self.isMuted = muted
 
         # Set our loop time to 0.05 cause we dont need super fast looping
-        self.loopTime = 0.001
+        self.loopTime = 0.05
 
         self.events = {
             "RECORD": Event(),
@@ -82,13 +82,13 @@ class SoundController(DriverBase):
 
     def muteMic(self):
         with open(os.devnull, "wb") as devnull:
-            while True:
+            for card in range(self.alsaSoundCardNum, 8):
                 try:
                     subprocess.check_call(
                         [
                             "/usr/bin/amixer",
                             "-c",
-                            str(self.alsaSoundCardNum),
+                            str(card),
                             "sset",
                             "Mic",
                             "mute",
@@ -96,12 +96,18 @@ class SoundController(DriverBase):
                         stdout=devnull,
                         stderr=subprocess.STDOUT,
                     )
-                    break
-                except subprocess.CalledProcessError as e:
-                    self.alsaSoundCardNum += 1
-                    logging.info(e)
+                    self.alsaSoundCardNum = card
+                    return
+                except subprocess.CalledProcessError:
+                    continue
+                except FileNotFoundError:
+                    logging.warning("amixer not found; unable to mute Mic.")
+                    return
                 except KeyboardInterrupt:
-                    break
+                    return
+        logging.warning(
+            "Unable to mute Mic on ALSA cards %d..7.", self.alsaSoundCardNum
+        )
 
     """
     Unmute the mic attatched to the waveshare adapter
@@ -109,18 +115,25 @@ class SoundController(DriverBase):
 
     def unmuteMic(self):
         with open(os.devnull, "wb") as devnull:
-            subprocess.check_call(
-                [
-                    "/usr/bin/amixer",
-                    "-c",
-                    str(self.alsaSoundCardNum),
-                    "sset",
-                    "Mic",
-                    "unmute",
-                ],
-                stdout=devnull,
-                stderr=subprocess.STDOUT,
-            )
+            try:
+                subprocess.check_call(
+                    [
+                        "/usr/bin/amixer",
+                        "-c",
+                        str(self.alsaSoundCardNum),
+                        "sset",
+                        "Mic",
+                        "unmute",
+                    ],
+                    stdout=devnull,
+                    stderr=subprocess.STDOUT,
+                )
+            except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+                logging.warning(
+                    "Unable to unmute Mic on ALSA card %d: %s",
+                    self.alsaSoundCardNum,
+                    exc,
+                )
 
     """ 
     Unmutes the speaker plays a sound and then mutes it again
@@ -182,7 +195,8 @@ class SoundController(DriverBase):
 
             while not gotRecording and retries < 3:
 
-                self.playClip("../media/startRecording.wav")
+                if not self.isMuted:
+                    self.playClip("../media/startRecording.wav")
 
                 # Record the microphone and return the file name that it was saved at
                 self.unmuteMic()
@@ -194,8 +208,12 @@ class SoundController(DriverBase):
                     gotRecording = True
                     self.soundControllerConnection.send({"voiceRecording": fileName})
                 else:
-                    self.playClip("../media/itemRequest.wav")
+                    if not self.isMuted:
+                        self.playClip("../media/itemRequest.wav")
                     retries += 1
+
+            if not gotRecording:
+                self.soundControllerConnection.send({"voiceRecording": ""})
 
             self.events["RECORD"][0].clear()
 

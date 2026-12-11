@@ -4,7 +4,7 @@
 
 The firmware runs on Raspberry Pi 5 devices inside a privileged ARM64 Balena container. It collects sensor and media data when the lid closes, provides Bluetooth-based setup and local feedback, retains uploads while offline, and sends multipart scans to the Smart Compost Bin server.
 
-The current application is Python 3.14 managed by `uv`. Native components include Intel RealSense (`librealsense2`/`pyrealsense2`), Bosch BSEC/BME68x, Raspberry Pi GPIO/I2C/SPI libraries (`gpiod`, `lgpio`), and `faster-whisper` (`ctranslate2` + `PyAV`). Image encoding uses `numpy` and `Pillow` (no OpenCV).
+The current application is Python 3.14 managed by `uv`. Native components include Intel RealSense (`librealsense2`/`pyrealsense2`), Bosch BSEC/BME68x, Raspberry Pi GPIO/I2C/SPI libraries (`gpiod`, `lgpio`), and ONNX Runtime (`onnxruntime` + pure-Python `onnx-asr` running NVIDIA Parakeet-TDT-0.6B-v3 and Silero VAD; see [ADR 0003](adr/0003-parakeet-tdt-onnx-asr.md)). Image encoding uses `numpy` and `Pillow` (no OpenCV).
 
 ## Current process topology
 
@@ -36,7 +36,7 @@ The names `ThreadedDriver` and `proccessList` are historical: these workers are 
 | `MainController` | Creates drivers, performs startup/tare behavior, coordinates a scan, calculates weight delta, and queues the payload. |
 | `DriverManager` | Creates shared data/events, starts workers, exposes events, and serializes the nested state into JSON-compatible values. |
 | Sensor drivers | Initialize hardware, update shared values, react to capture/control events, and write media under the persistent data directory. |
-| `AsyncPublisher` | Coordinates local Whisper transcription, `OfflineScanQueue` delivery, upload retries, and post-acknowledgement media cleanup. |
+| `AsyncPublisher` | Coordinates local ONNX Parakeet-TDT-0.6B-v3 + Silero VAD transcription (including pre-transcription during load-cell settling), `OfflineScanQueue` delivery, upload retries, and post-acknowledgement media cleanup. |
 | `OfflineScanQueue` (`src/helpers/scan_queue.py`) | Persists pending and dead-lettered scan records in SQLite WAL (`/firmware/data/queue.db`) and tracks in-memory exponential backoff, queue rotation, and auth-blocked state. |
 | `WiFiManager` and `BluetoothDriver` | Call NetworkManager commands, advertise GATT services, accept setup values, and report connection state. |
 | `RequestHandler` | Builds the server URL, reads or lazily self-enrolls API credentials via `DeviceKeyManager`, creates the multipart request, and sends heartbeat/upload requests. |
@@ -48,8 +48,8 @@ The names `ThreadedDriver` and `proccessList` are historical: these workers are 
 1. A lid-close event reaches the controller.
 2. Audio recording and the two camera capture events start.
 3. The controller waits for all capture events to clear and receives three filename dictionaries through pipes.
-4. After load-cell debounce, the controller snapshots the shared data and queues a packet with a generated UUID.
-5. `AsyncPublisher` persists the scan record into `../data/queue.db` via `OfflineScanQueue`, transcribes scan audio once (caching the result), and sends the multipart request.
+4. Immediately after capture validation, the controller dispatches a best-effort pre-transcription hint on `pretranscribeQueue` so local ASR overlaps the 6-second load-cell debounce, then snapshots shared data and queues the full packet on `publisherQueue` with the same UUID.
+5. `AsyncPublisher` (running at `nice +10`) persists the scan record into `../data/queue.db` via `OfflineScanQueue`, applies any pre-transcribed result or transcribes once (caching the result), and sends the multipart request.
 6. On the API's success response, `OfflineScanQueue` commits removal before local media files are deleted. Retryable and auth-blocked failures remain queued with in-memory exponential backoff; terminal 4xx/missing-file failures are dead-lettered without deleting media.
 
 The exact external contract is documented in [the scan upload protocol](protocols/scan-upload.md).
@@ -91,7 +91,7 @@ Reporting runs on its own worker thread inside `BalenaTagReporter`, is created d
 ## Packaging and deployment
 
 - `pyproject.toml` and `uv.lock` define the Python environment used by the current Docker build (with Raspberry Pi `rpi-lgpio` locked under the optional `pi` extra).
-- The 3-stage `Dockerfile` pre-quantizes `openai/whisper-small.en` to CTranslate2 `int8` on `$BUILDPLATFORM` (`model` stage), compiles pinned `lgpio`, the vendored BME68x/BSEC wheel, and the locked Python venv (`builder` stage), and assembles a `python:3.14-slim-bookworm` runtime image (`runtime` stage) with `librealsense2.so.2.57` in `/usr/local/lib`, `pyrealsense2` in `site-packages`, and runtime-only apt libraries.
+- The 3-stage `Dockerfile` downloads pinned `int8` NVIDIA Parakeet-TDT-0.6B-v3 and Silero VAD ONNX artifacts on `$BUILDPLATFORM` (`model` stage), compiles pinned `lgpio`, the vendored BME68x/BSEC wheel, and the locked Python venv (`builder` stage), and assembles a `python:3.14-slim-bookworm` runtime image (`runtime` stage) with `librealsense2.so.2.57` in `/usr/local/lib`, `pyrealsense2` in `site-packages`, and runtime-only apt libraries.
 - `.github/workflows/docker-image.yml` cross-builds `linux/arm64` and publishes a Docker image.
 - `deploy/docker-compose.yml` runs that image with host networking, DBus, the `balena-api` feature label, persistent storage, device mappings, and privileged access.
 - `deploy/balena.yml` contains separate application metadata.

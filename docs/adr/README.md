@@ -18,4 +18,5 @@ Do not rewrite accepted history. Supersede an ADR with a new numbered record and
 
 - [0001 — Repository-owned development workflow](0001-repository-owned-development-workflow.md)
 - [0002 — Publish BME688 calibration state as a balena device tag](0002-bme688-calibration-device-tag.md)
+- [0003 — Migrate on-device ASR to NVIDIA Parakeet-TDT-0.6B-v3 and Silero VAD via ONNX Runtime](0003-parakeet-tdt-onnx-asr.md)
 

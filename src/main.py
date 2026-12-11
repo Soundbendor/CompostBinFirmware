@@ -26,7 +26,7 @@ def main():
     while(True):
         try:
             controller.handleCallbacks()
-            sleep(0.001)
+            sleep(0.05)
            
         # On keyboard interrupt we want to cleanly exit
         except KeyboardInterrupt:

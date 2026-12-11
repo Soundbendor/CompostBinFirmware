@@ -89,6 +89,7 @@ class MainController:
 
         # Queue of data that needs to be published to the server
         self.publisherQueue = Queue()
+        self.pretranscribeQueue = Queue()
 
         self.isMuted = False
         self.loadConfig()
@@ -106,7 +107,9 @@ class MainController:
             LidSwitch(),
             RealsenseCam(realsenseControllerConenction),
             SoundController(soundControllerConnection, self.isMuted),
-            AsyncPublisher(self.publisherQueue),
+            AsyncPublisher(
+                self.publisherQueue, pretranscribeQueue=self.pretranscribeQueue
+            ),
             BluetoothDriver(self.isMuted),
         )
 
@@ -346,6 +349,13 @@ class MainController:
         # Set the light to yellow before recording the
         self.manager.setEvent("LEDDriver.PROCESSING")
 
+        # Mint the scan UUID now and start local ASR while waiting for load-cell debounce.
+        uid = str(uuid.uuid4())
+        pretranscribe_queue = getattr(self, "pretranscribeQueue", None)
+        voice_path = fileNames.get("voiceRecording")
+        if pretranscribe_queue is not None and isinstance(voice_path, str) and voice_path:
+            pretranscribe_queue.put((uid, voice_path))
+
         # Add the most recent batch of data to the transcription and publishing queue
 
         self.manager.setEvent("SoundController.STOP_RECORDING")
@@ -356,7 +366,6 @@ class MainController:
         data["NAU7802"]["data"]["weight_delta"].value = (
             data["NAU7802"]["data"]["weight"].value - self.startingWeight
         )
-        uid = str(uuid.uuid4())
         self.publisherQueue.put((uid, fileNames, self.manager.getJSON(), False))
         return True
 
