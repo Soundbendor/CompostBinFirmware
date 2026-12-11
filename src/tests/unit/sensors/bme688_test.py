@@ -4,6 +4,7 @@ available on a workstation, so it is replaced by a fake that records how the
 driver constructed it. All values are synthetic.
 """
 
+import pickle
 import struct
 import sys
 import threading
@@ -23,6 +24,7 @@ from drivers.sensors.bme688_bsec_config import (
     BSEC_CONFIG_33V_3S_4D,
     BSEC_CONFIG_BLOB_LENGTH,
 )
+from helpers.i2c_lock import DEFAULT_I2C_LOCK_PATH, I2CBusLock
 
 CALIBRATION_SECONDS = 24 * 3600
 
@@ -282,9 +284,9 @@ def write_state(data_dir, contents):
     (data_dir / "bme688_state.txt").write_text(contents)
 
 
-def build_driver(env=None):
+def build_driver(env=None, **kwargs):
     with patch.dict("os.environ", env or {}, clear=True):
-        driver = BME688()
+        driver = BME688(**kwargs)
     # testing=True makes DriverBase.getEvent() read raw events instead of [event, callback]
     driver.testing = True
     driver.data = driver.createDataDict()
@@ -1231,6 +1233,266 @@ def test_kill_skips_checkpoint_when_uncalibrated_and_closes_i2c(
     assert not (data_dir / "bme688_state.txt").exists()
     assert sensor.close_i2c_calls == 1
     assert driver.sensor is None
+
+
+class RecordingLock:
+    """In-process context manager recording lock depth and enter/exit counts."""
+
+    def __init__(self):
+        self.entered = 0
+        self.exited = 0
+        self.depth = 0
+        self.max_depth = 0
+
+    def __enter__(self):
+        self.entered += 1
+        self.depth += 1
+        self.max_depth = max(self.max_depth, self.depth)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.depth -= 1
+        self.exited += 1
+        return False
+
+
+class SplitFakeBME68X(FakeBME68X):
+    """Fake extension exposing split trigger/finish BSEC measurement methods."""
+
+    def __init__(self, i2c_address, debug_mode):
+        super().__init__(i2c_address, debug_mode)
+        self.delay_us = 180_000
+        self.trigger_calls = 0
+        self.finish_calls = 0
+        self.get_bsec_data_calls = 0
+        self.trigger_error = None
+        self.finish_error = None
+
+    def trigger_bsec_measurement(self):
+        self.trigger_calls += 1
+        self.call_order.append("trigger_bsec_measurement")
+        if self.trigger_error is not None:
+            raise self.trigger_error
+        return self.delay_us
+
+    def finish_bsec_measurement(self):
+        self.finish_calls += 1
+        self.call_order.append("finish_bsec_measurement")
+        if self.finish_error is not None:
+            raise self.finish_error
+        return self.bsec_data
+
+    def get_bsec_data(self):
+        self.get_bsec_data_calls += 1
+        return super().get_bsec_data()
+
+
+def test_bme688_defaults_to_shared_i2c_lock_and_is_picklable(tmp_path):
+    default_driver = BME688()
+    assert isinstance(default_driver._i2c_lock, I2CBusLock)
+    assert default_driver._i2c_lock.lock_path == DEFAULT_I2C_LOCK_PATH
+
+    custom_path = str(tmp_path / "custom_i2c1.lock")
+    custom_driver = BME688(lock_path=custom_path)
+    # multiprocessing.Event only pickles during Process spawn; clear events to
+    # verify every other attribute on BME688 (including _i2c_lock and _sleep)
+    # survives pickling across DriverManager worker startup.
+    custom_driver.events = {}
+    restored = pickle.loads(pickle.dumps(custom_driver))
+    assert isinstance(restored._i2c_lock, I2CBusLock)
+    assert restored._i2c_lock.lock_path == custom_path
+    with restored._i2c_lock:
+        assert Path(custom_path).exists()
+
+
+def test_initialize_and_monolithic_measure_hold_i2c_lock_only_for_i2c_calls(
+    reporter, data_dir
+):
+    write_state(data_dir, str(SYNTHETIC_STATE))
+    lock = RecordingLock()
+    observed: list[tuple[str, int]] = []
+
+    class ObservingFakeBME68X(FakeBME68X):
+        def __init__(self, i2c_address, debug_mode):
+            observed.append(("init", lock.depth))
+            super().__init__(i2c_address, debug_mode)
+
+        def set_temp_offset(self, offset):
+            observed.append(("set_temp_offset", lock.depth))
+            return super().set_temp_offset(offset)
+
+        def set_bsec_conf(self, conf):
+            observed.append(("set_bsec_conf", lock.depth))
+            return super().set_bsec_conf(conf)
+
+        def set_bsec_state(self, state):
+            observed.append(("set_bsec_state", lock.depth))
+            return super().set_bsec_state(state)
+
+        def set_sample_rate(self, sample_rate):
+            observed.append(("set_sample_rate", lock.depth))
+            return super().set_sample_rate(sample_rate)
+
+        def get_bsec_data(self):
+            observed.append(("get_bsec_data", lock.depth))
+            return super().get_bsec_data()
+
+        def get_bsec_state(self):
+            observed.append(("get_bsec_state", lock.depth))
+            return super().get_bsec_state()
+
+        def close_i2c(self):
+            observed.append(("close_i2c", lock.depth))
+            return super().close_i2c()
+
+    driver = build_driver(i2c_lock=lock)
+    with patch("drivers.sensors.BME688.BME68X", ObservingFakeBME68X):
+        driver.initialize()
+
+    driver.measure()
+    with patch.object(driver.sensor, "get_bsec_data", side_effect=OSError("bus error")):
+        driver.measure()
+    driver.kill()
+
+    assert observed == [
+        ("init", 1),
+        ("set_temp_offset", 0),
+        ("set_bsec_conf", 0),
+        ("set_bsec_state", 0),
+        ("set_sample_rate", 0),
+        ("get_bsec_data", 1),
+        ("get_bsec_state", 0),
+        ("close_i2c", 0),
+    ]
+    assert lock.depth == 0
+    assert lock.entered == lock.exited == 3
+    assert lock.max_depth == 1
+
+
+def test_split_bsec_measurement_releases_locks_during_heater_dwell(reporter, data_dir):
+    lock = RecordingLock()
+    events: list[tuple[str, int]] = []
+    slept: list[float] = []
+
+    class ObservingSplitFake(SplitFakeBME68X):
+        def trigger_bsec_measurement(self):
+            events.append(("trigger", lock.depth))
+            return super().trigger_bsec_measurement()
+
+        def finish_bsec_measurement(self):
+            events.append(("finish", lock.depth))
+            return super().finish_bsec_measurement()
+
+    driver = None
+
+    def recording_sleep(duration_s: float) -> None:
+        slept.append(duration_s)
+        events.append(("sleep", lock.depth))
+        assert lock.depth == 0
+        # sensor_lock must also be released across the heater dwell.
+        assert driver is not None
+        assert driver.sensor_lock.acquire(blocking=False)
+        driver.sensor_lock.release()
+
+    driver = build_driver(i2c_lock=lock, sleeper=recording_sleep)
+    with patch("drivers.sensors.BME688.BME68X", ObservingSplitFake):
+        driver.initialize()
+
+    driver.measure()
+
+    assert events == [("trigger", 1), ("sleep", 0), ("finish", 1)]
+    assert slept == [pytest.approx(0.18)]
+    assert driver.sensor.trigger_calls == 1
+    assert driver.sensor.finish_calls == 1
+    assert driver.sensor.get_bsec_data_calls == 0
+    assert driver.data["temperature(c)"].value == 19.61
+    assert lock.depth == 0
+    # 1 for initialize(), 1 for trigger(), 1 for finish()
+    assert lock.entered == lock.exited == 3
+
+
+def test_split_bsec_measurement_skips_sleep_and_finish_when_not_due(reporter, data_dir):
+    lock = RecordingLock()
+    slept: list[float] = []
+    driver = build_driver(i2c_lock=lock, sleeper=slept.append)
+
+    with patch("drivers.sensors.BME688.BME68X", SplitFakeBME68X):
+        driver.initialize()
+
+    driver.sensor.delay_us = None
+    driver.measure()
+
+    assert slept == []
+    assert driver.sensor.trigger_calls == 1
+    assert driver.sensor.finish_calls == 0
+    assert lock.depth == 0
+    assert lock.entered == lock.exited == 2
+
+
+def test_split_bsec_measurement_releases_lock_on_trigger_and_finish_errors(
+    reporter, data_dir
+):
+    lock = RecordingLock()
+    slept: list[float] = []
+    driver = build_driver(i2c_lock=lock, sleeper=slept.append)
+
+    with patch("drivers.sensors.BME688.BME68X", SplitFakeBME68X):
+        driver.initialize()
+
+    driver.sensor.trigger_error = OSError("trigger failed")
+    driver.measure()
+    assert slept == []
+    assert driver.sensor.finish_calls == 0
+    assert lock.depth == 0
+
+    driver.sensor.trigger_error = None
+    driver.sensor.finish_error = OSError("finish failed")
+    driver.measure()
+    assert slept == [pytest.approx(0.18)]
+    assert driver.sensor.finish_calls == 1
+    assert lock.depth == 0
+    assert lock.entered == lock.exited
+
+
+def test_split_calibration_cancels_during_heater_dwell_without_holding_i2c_lock(
+    reporter, data_dir
+):
+    lock = RecordingLock()
+    triggered = threading.Event()
+
+    class LongDwellSplitFake(SplitFakeBME68X):
+        def __init__(self, i2c_address, debug_mode):
+            super().__init__(i2c_address, debug_mode)
+            self.delay_us = 5_000_000  # 5 s dwell; STOP_CALIBRATION must wake immediately
+
+        def trigger_bsec_measurement(self):
+            result = super().trigger_bsec_measurement()
+            triggered.set()
+            return result
+
+    driver = build_driver(i2c_lock=lock)
+    with patch("drivers.sensors.BME688.BME68X", LongDwellSplitFake):
+        driver.initialize()
+
+    start_calibration(driver)
+    assert triggered.wait(5.0)
+    # Wait briefly until the worker exits trigger_bsec_measurement and enters wakeup.wait.
+    assert wait_for(lambda: lock.depth == 0, timeout=1.0)
+
+    driver.getEvent("STOP_CALIBRATION").set()
+    driver.handleEvents()
+    driver.calibration_thread.join(0.5)
+
+    assert driver.calibration_thread is None
+    assert driver.is_calibrating is False
+    assert driver.sensor.finish_calls == 0
+    assert lock.depth == 0
+    assert not (data_dir / "bme688_state.txt").exists()
+    assert reporter.instances[0].states == [
+        STATE_UNHEALTHY,
+        STATE_CALIBRATING,
+        STATE_UNHEALTHY,
+    ]
 
 
 if __name__ == "__main__":

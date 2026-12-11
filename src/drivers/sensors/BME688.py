@@ -2,12 +2,14 @@
 Abstraction layer for the BME688 gas sensor
 """
 
+from contextlib import AbstractContextManager
 import logging
 import math
 import os
 import threading
-from time import monotonic, time
+from time import monotonic, sleep, time
 from pathlib import Path
+from typing import Any, Callable
 
 from bme68x import BME68X
 import bme68xConstants as bme_cnst
@@ -26,6 +28,7 @@ from drivers.sensors.bme688_bsec_config import (
     BSEC_CONFIG_33V_3S_4D,
     BSEC_CONFIG_BLOB_LENGTH,
 )
+from helpers.i2c_lock import DEFAULT_I2C_LOCK_PATH, I2CBusLock
 from multiprocessing import Value, Event
 
 # BSEC_OK from the vendored bsec_datatypes.h
@@ -53,10 +56,21 @@ class BME688(DriverBase):
     :param i2c_address: The given I2C address this device is registered with
     """
 
-    def __init__(self, i2c_address=0x77):
+    def __init__(
+        self,
+        i2c_address=0x77,
+        *,
+        i2c_lock: AbstractContextManager[Any] | None = None,
+        lock_path: str = DEFAULT_I2C_LOCK_PATH,
+        sleeper: Callable[[float], None] = sleep,
+    ):
         super().__init__("BME688")
 
         self.i2c_address = i2c_address
+        self._i2c_lock: AbstractContextManager[Any] = (
+            i2c_lock if i2c_lock is not None else I2CBusLock(lock_path)
+        )
+        self._sleep = sleeper
         self.sensor = None
         self.failedToInit = False
         self.sample_rate = bsec.BSEC_SAMPLE_RATE_LP
@@ -153,7 +167,8 @@ class BME688(DriverBase):
             self.sensor_lock = threading.Lock()
             self.calibration_lock = threading.Lock()
             self.calibration_wakeup = threading.Event()
-            self.sensor = BME68X(self.i2c_address, self.debug_mode)
+            with self._i2c_lock:
+                self.sensor = BME68X(self.i2c_address, self.debug_mode)
 
             if not self._configureTempOffset():
                 raise RuntimeError("BSEC rejected the configured temperature offset")
@@ -217,6 +232,52 @@ class BME688(DriverBase):
         if self.is_calibrating or not self.has_valid_calibration:
             self._reportAccuracy(self.data["iaq_accuracy"].value)
 
+    def _readBsecSample(self, *, wakeup: Any | None = None) -> dict | None:
+        """Read one BSEC sample while holding ``self._i2c_lock`` only for wire I/O.
+
+        When the native extension exposes ``trigger_bsec_measurement`` and
+        ``finish_bsec_measurement``, the 140-320 ms forced-mode heater dwell runs
+        outside both ``self._i2c_lock`` and ``self.sensor_lock`` so NAU7802 and
+        MLX90640 are not stalled on ``/dev/i2c-1``. Falls back to locked
+        ``get_bsec_data()`` if an older extension or test double is loaded.
+        """
+        sensor = self.sensor
+        if sensor is None:
+            return None
+
+        trigger = getattr(sensor, "trigger_bsec_measurement", None)
+        finish = getattr(sensor, "finish_bsec_measurement", None)
+
+        if callable(trigger) and callable(finish):
+            with self.sensor_lock:
+                if self.sensor is not sensor:
+                    return None
+                with self._i2c_lock:
+                    delay_us = trigger()
+
+            if delay_us is None:
+                return None
+
+            delay_s = max(0.0, float(delay_us) / 1_000_000.0)
+            if delay_s > 0.0:
+                if wakeup is not None:
+                    if wakeup.wait(delay_s) or not self.is_calibrating:
+                        return None
+                else:
+                    self._sleep(delay_s)
+
+            with self.sensor_lock:
+                if self.sensor is not sensor:
+                    return None
+                with self._i2c_lock:
+                    return finish()
+
+        with self.sensor_lock:
+            if self.sensor is not sensor:
+                return None
+            with self._i2c_lock:
+                return sensor.get_bsec_data()
+
     def measure(self):
         # Always check events, even if sensor isn't ready,
         # but the handler must be safe.
@@ -231,8 +292,7 @@ class BME688(DriverBase):
             return
 
         try:
-            with self.sensor_lock:
-                bsec_data = self.sensor.get_bsec_data()
+            bsec_data = self._readBsecSample()
 
             if not bsec_data:
                 # The sensor may not have data ready immediately
@@ -513,8 +573,7 @@ class BME688(DriverBase):
                 state = None
                 while not state and self.is_calibrating:
                     try:
-                        with self.sensor_lock:
-                            state = self.sensor.get_bsec_data()
+                        state = self._readBsecSample(wakeup=self.calibration_wakeup)
                     except Exception as e:
                         consecutive_failures += 1
                         if consecutive_failures >= MAX_CALIBRATION_READ_FAILURES:
