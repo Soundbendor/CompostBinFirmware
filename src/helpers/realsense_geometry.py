@@ -31,11 +31,12 @@ DEFAULT_MAX_EDGE_M = 0.018
 DEFAULT_AE_ROI_FRACTION = 0.55
 DEFAULT_FLOOR_ROI_FRACTION = 0.50
 
-# Bare-floor extrinsic tare health thresholds (docs/plans/realsense_calibration.md §5.3).
+# Bare-floor extrinsic tare health thresholds (docs/plans/realsense_calibration.md §5.3,
+# tuned to cover both ~8.5 in / 0.217 m inner-liner clearance and deeper ~12 in bins).
 HEALTH_MIN_VALID_ROI_RATIO = 0.85
 HEALTH_MIN_INLIER_RATIO = 0.85
 HEALTH_MAX_PLANE_RMS_MM = 2.0
-HEALTH_MIN_FLOOR_DISTANCE_M = 0.25
+HEALTH_MIN_FLOOR_DISTANCE_M = 0.18
 HEALTH_MAX_FLOOR_DISTANCE_M = 0.36
 HEALTH_MAX_TILT_DEG = 12.0
 
@@ -402,7 +403,8 @@ def fit_floor_plane_extrinsics(
                 "valid_roi_ratio": False,
                 "inlier_ratio": False,
                 "plane_rms_mm": False,
-                "geometry_bounds": False,
+                "floor_distance_m": False,
+                "tilt_deg": False,
             },
             failure_reasons=["Invalid vertex grid shape for floor plane fit"],
             calibration=None,
@@ -433,7 +435,8 @@ def fit_floor_plane_extrinsics(
                 "valid_roi_ratio": False,
                 "inlier_ratio": False,
                 "plane_rms_mm": False,
-                "geometry_bounds": False,
+                "floor_distance_m": False,
+                "tilt_deg": False,
             },
             failure_reasons=[
                 f"valid_roi_ratio={valid_roi_ratio:.3f} (< {min_valid_roi_ratio:.2f}); "
@@ -481,7 +484,8 @@ def fit_floor_plane_extrinsics(
                 "valid_roi_ratio": valid_roi_ratio >= min_valid_roi_ratio,
                 "inlier_ratio": False,
                 "plane_rms_mm": False,
-                "geometry_bounds": False,
+                "floor_distance_m": False,
+                "tilt_deg": False,
             },
             failure_reasons=["RANSAC failed to find a non-degenerate floor plane"],
             calibration=None,
@@ -530,10 +534,8 @@ def fit_floor_plane_extrinsics(
         "valid_roi_ratio": valid_roi_ratio >= min_valid_roi_ratio,
         "inlier_ratio": inlier_ratio >= min_inlier_ratio,
         "plane_rms_mm": plane_rms_mm <= max_plane_rms_mm,
-        "geometry_bounds": (
-            min_floor_distance_m <= floor_distance_m <= max_floor_distance_m
-            and tilt_deg <= max_tilt_deg
-        ),
+        "floor_distance_m": min_floor_distance_m <= floor_distance_m <= max_floor_distance_m,
+        "tilt_deg": tilt_deg <= max_tilt_deg,
     }
 
     failure_reasons: list[str] = []
@@ -549,10 +551,13 @@ def fit_floor_plane_extrinsics(
         failure_reasons.append(
             f"plane_rms_mm={plane_rms_mm:.2f} > {max_plane_rms_mm:.2f}"
         )
-    if not checks["geometry_bounds"]:
+    if not checks["floor_distance_m"]:
         failure_reasons.append(
-            f"floor_distance_m={floor_distance_m:.4f} (expected {min_floor_distance_m:.2f}-{max_floor_distance_m:.2f}) "
-            f"or tilt_deg={tilt_deg:.2f} (> {max_tilt_deg:.1f})"
+            f"floor_distance_m={floor_distance_m:.4f} (expected {min_floor_distance_m:.2f}-{max_floor_distance_m:.2f})"
+        )
+    if not checks["tilt_deg"]:
+        failure_reasons.append(
+            f"tilt_deg={tilt_deg:.2f} (> {max_tilt_deg:.1f})"
         )
 
     calibration = ExtrinsicsCalibration(

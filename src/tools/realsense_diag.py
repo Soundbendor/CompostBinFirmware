@@ -120,8 +120,8 @@ def format_human_report(report: dict[str, Any]) -> str:
         f"  valid_roi_ratio : {m['valid_roi_ratio']:.4f}  [{'PASS' if checks.get('valid_roi_ratio') else 'FAIL'}] (target >= 0.85)",
         f"  inlier_ratio    : {m['inlier_ratio']:.4f}  [{'PASS' if checks.get('inlier_ratio') else 'FAIL'}] (target >= 0.85)",
         f"  plane_rms_mm    : {m['plane_rms_mm']} mm  [{'PASS' if checks.get('plane_rms_mm') else 'FAIL'}] (target <= 2.0 mm)",
-        f"  floor_distance_m: {m['floor_distance_m']:.5f} m  [{'PASS' if checks.get('geometry_bounds') else 'FAIL'}] (target 0.25-0.36 m)",
-        f"  tilt_deg        : {m['tilt_deg']:.3f} deg  [{'PASS' if checks.get('geometry_bounds') else 'FAIL'}] (target <= 12.0 deg)",
+        f"  floor_distance_m: {m['floor_distance_m']:.5f} m  [{'PASS' if checks.get('floor_distance_m') else 'FAIL'}] (target 0.18-0.36 m)",
+        f"  tilt_deg        : {m['tilt_deg']:.3f} deg  [{'PASS' if checks.get('tilt_deg') else 'FAIL'}] (target <= 12.0 deg)",
     ]
     if report["failure_reasons"]:
         lines.append("  Failures        : " + "; ".join(report["failure_reasons"]))

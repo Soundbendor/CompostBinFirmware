@@ -182,17 +182,19 @@ def test_fit_floor_plane_extrinsics_fails_health_gates_on_bad_floors():
     assert res_sparse.passed is False
     assert res_sparse.checks["valid_roi_ratio"] is False
 
-    # 2. Out-of-bounds floor distance (e.g., compost pile or weight inside bin at 0.19 m)
-    filled_bin = _make_plane_grid(40, 60, floor_distance_m=0.19)
+    # 2. Out-of-bounds floor distance (e.g., compost pile or weight inside bin at 0.14 m)
+    filled_bin = _make_plane_grid(40, 60, floor_distance_m=0.14)
     res_filled = fit_floor_plane_extrinsics(filled_bin)
     assert res_filled.passed is False
-    assert res_filled.checks["geometry_bounds"] is False
+    assert res_filled.checks["floor_distance_m"] is False
+    assert res_filled.checks["tilt_deg"] is True
 
     # 3. Excessive tilt (lid ajar at 18 deg)
-    ajar = _make_plane_grid(40, 60, floor_distance_m=0.305, pitch_deg=18.0)
+    ajar = _make_plane_grid(40, 60, floor_distance_m=0.217, pitch_deg=18.0)
     res_ajar = fit_floor_plane_extrinsics(ajar)
     assert res_ajar.passed is False
-    assert res_ajar.checks["geometry_bounds"] is False
+    assert res_ajar.checks["floor_distance_m"] is True
+    assert res_ajar.checks["tilt_deg"] is False
 
     # 4. Excessive surface chatter / noise (> 2.0 mm RMS)
     noisy = _make_plane_grid(40, 60, floor_distance_m=0.305, noise_std_m=0.004, rng_seed=3)
