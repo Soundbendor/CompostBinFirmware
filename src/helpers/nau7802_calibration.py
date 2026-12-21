@@ -16,19 +16,24 @@ stored alongside ``calibration_factor`` and ``zero_offset``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 import json
 import logging
 import math
 import os
 import tempfile
-from typing import Any, Mapping
+import time
+from collections import deque
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import Any
 
 from drivers.sensors.nau7802_chip import (
-    GAIN_TO_BITS,
-    LDO_VOLTS_TO_BITS,
-    SPS_TO_BITS,
+    NAU7802Chip,
+    validate_gain,
+    validate_ldo_volts,
+    validate_sample_rate,
 )
 
 CALIBRATION_DIRNAME = "calibration"
@@ -40,6 +45,10 @@ LEGACY_FALLBACK_GAIN = 16
 DEFAULT_LDO_VOLTS = 3.0
 DEFAULT_SAMPLE_RATE_SPS = 10
 
+DEFAULT_WINDOW_SIZE = 20
+DEFAULT_MIN_SETTLE_SAMPLES = 10
+DEFAULT_TRIM_FRACTION = 0.2
+
 ENV_CALIBRATION_FACTOR = "NAU7802_CALIBRATION_FACTOR"
 ENV_ZERO_OFFSET = "NAU7802_ZERO_OFFSET"
 ENV_GAIN = "NAU7802_GAIN"
@@ -47,8 +56,88 @@ ENV_LDO_VOLTS = "NAU7802_LDO_VOLTS"
 ENV_SAMPLE_RATE_SPS = "NAU7802_SAMPLE_RATE_SPS"
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+def utc_now_iso() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+class ScaleFilter:
+    """Rolling trimmed-mean outlier filter and recent-window settling detector."""
+
+    def __init__(
+        self,
+        *,
+        window_size: int = DEFAULT_WINDOW_SIZE,
+        min_settle_samples: int = DEFAULT_MIN_SETTLE_SAMPLES,
+        trim_fraction: float = DEFAULT_TRIM_FRACTION,
+    ) -> None:
+        if window_size < 1:
+            raise ValueError("window_size must be >= 1")
+        if min_settle_samples < 1 or min_settle_samples > window_size:
+            raise ValueError("min_settle_samples must be in [1, window_size]")
+        if not (0.0 <= trim_fraction < 0.5):
+            raise ValueError("trim_fraction must be in [0.0, 0.5)")
+        self.window_size = window_size
+        self.min_settle_samples = min_settle_samples
+        self.trim_fraction = trim_fraction
+        self._samples: deque[int] = deque(maxlen=window_size)
+
+    def add(self, raw_counts: int) -> None:
+        self._samples.append(int(raw_counts))
+
+    def clear(self) -> None:
+        self._samples.clear()
+
+    def __len__(self) -> int:
+        return len(self._samples)
+
+    @property
+    def has_settle_window(self) -> bool:
+        return len(self._samples) >= self.min_settle_samples
+
+    def trimmed_mean(self) -> float:
+        if not self._samples:
+            raise ValueError("ScaleFilter has no samples")
+        ordered = sorted(self._samples)
+        trim = int(len(ordered) * self.trim_fraction)
+        core = ordered[trim:-trim] if trim > 0 and (len(ordered) - 2 * trim) >= 1 else ordered
+        return sum(core) / len(core)
+
+    def recent_stddev(self) -> float:
+        """Return population standard deviation over the most recent settle window."""
+        if len(self._samples) < 2:
+            return 0.0
+        recent = list(self._samples)[-self.min_settle_samples :]
+        mean = sum(recent) / len(recent)
+        variance = sum((x - mean) ** 2 for x in recent) / len(recent)
+        return math.sqrt(variance)
+
+
+def sample_settled_window(
+    chip: NAU7802Chip,
+    sample_count: int,
+    *,
+    trim_fraction: float = DEFAULT_TRIM_FRACTION,
+    settle_stddev_counts: float | None = None,
+    max_settle_s: float = 0.0,
+    timeout_s: float | None = None,
+    poll_interval_s: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[float, float, bool]:
+    """Read ``sample_count`` samples and optionally wait for oscillation to settle."""
+    collector = ScaleFilter(
+        window_size=sample_count,
+        min_settle_samples=sample_count,
+        trim_fraction=trim_fraction,
+    )
+    for _ in range(sample_count):
+        collector.add(chip.wait_and_read(timeout_s=timeout_s, poll_interval_s=poll_interval_s))
+    if settle_stddev_counts is not None:
+        deadline = clock() + max_settle_s
+        while collector.recent_stddev() > settle_stddev_counts and clock() < deadline:
+            collector.add(chip.wait_and_read(timeout_s=timeout_s, poll_interval_s=poll_interval_s))
+    stddev = collector.recent_stddev()
+    settled = settle_stddev_counts is None or stddev <= settle_stddev_counts
+    return collector.trimmed_mean(), stddev, settled
 
 
 def _parse_finite_float(value: Any, name: str, *, allow_zero: bool = True) -> float:
@@ -65,26 +154,17 @@ def _parse_finite_float(value: Any, name: str, *, allow_zero: bool = True) -> fl
 def _parse_gain(value: Any) -> int:
     if isinstance(value, bool):
         raise ValueError("gain must be an integer, not bool")
-    parsed = int(value)
-    if parsed not in GAIN_TO_BITS:
-        raise ValueError(f"Unsupported NAU7802 gain {parsed!r}")
-    return parsed
+    return validate_gain(int(value))
 
 
 def _parse_ldo(value: Any) -> float:
-    parsed = round(_parse_finite_float(value, "ldo_volts", allow_zero=False), 1)
-    if parsed not in LDO_VOLTS_TO_BITS:
-        raise ValueError(f"Unsupported NAU7802 LDO voltage {parsed!r}")
-    return parsed
+    return validate_ldo_volts(_parse_finite_float(value, "ldo_volts", allow_zero=False))
 
 
 def _parse_sps(value: Any) -> int:
     if isinstance(value, bool):
         raise ValueError("sample_rate_sps must be an integer, not bool")
-    parsed = int(value)
-    if parsed not in SPS_TO_BITS:
-        raise ValueError(f"Unsupported NAU7802 sample rate {parsed!r}")
-    return parsed
+    return validate_sample_rate(int(value))
 
 
 @dataclass(frozen=True)
@@ -106,9 +186,7 @@ class NAU7802Calibration:
         object.__setattr__(
             self,
             "calibration_factor",
-            _parse_finite_float(
-                self.calibration_factor, "calibration_factor", allow_zero=False
-            ),
+            _parse_finite_float(self.calibration_factor, "calibration_factor", allow_zero=False),
         )
         object.__setattr__(
             self,
@@ -117,9 +195,7 @@ class NAU7802Calibration:
         )
         object.__setattr__(self, "gain", _parse_gain(self.gain))
         object.__setattr__(self, "ldo_volts", _parse_ldo(self.ldo_volts))
-        object.__setattr__(
-            self, "sample_rate_sps", _parse_sps(self.sample_rate_sps)
-        )
+        object.__setattr__(self, "sample_rate_sps", _parse_sps(self.sample_rate_sps))
         if self.calibration_mass_g is not None:
             mass = _parse_finite_float(
                 self.calibration_mass_g, "calibration_mass_g", allow_zero=False
@@ -169,11 +245,13 @@ class NAU7802Calibration:
                 "NAU7802 calibration JSON requires explicit 'gain' to prevent scale mismatch"
             )
         return cls(
-            calibration_factor=payload["calibration_factor"],
-            zero_offset=payload["zero_offset"],
-            gain=payload["gain"],
-            ldo_volts=payload.get("ldo_volts", DEFAULT_LDO_VOLTS),
-            sample_rate_sps=payload.get("sample_rate_sps", DEFAULT_SAMPLE_RATE_SPS),
+            calibration_factor=_parse_finite_float(
+                payload["calibration_factor"], "calibration_factor", allow_zero=False
+            ),
+            zero_offset=_parse_finite_float(payload["zero_offset"], "zero_offset", allow_zero=True),
+            gain=_parse_gain(payload["gain"]),
+            ldo_volts=_parse_ldo(payload.get("ldo_volts", DEFAULT_LDO_VOLTS)),
+            sample_rate_sps=_parse_sps(payload.get("sample_rate_sps", DEFAULT_SAMPLE_RATE_SPS)),
             unit=str(payload.get("unit", "g")),
             calibration_mass_g=payload.get("calibration_mass_g"),
             calibrated_at_utc=payload.get("calibrated_at_utc"),
@@ -199,17 +277,13 @@ def _fsync_directory(dir_path: str) -> None:
         os.close(dir_fd)
 
 
-def save_calibration(
-    calibration: NAU7802Calibration, *, data_dir: str = "../data"
-) -> str:
+def save_calibration(calibration: NAU7802Calibration, *, data_dir: str = "../data") -> str:
     """Persist ``calibration`` atomically to ``<data_dir>/calibration/nau7802.json``."""
     target_path = calibration_file_path(data_dir)
     cal_dir = os.path.dirname(target_path)
     os.makedirs(cal_dir, exist_ok=True)
 
-    fd, temp_path = tempfile.mkstemp(
-        prefix=".nau7802.", suffix=".tmp", dir=cal_dir
-    )
+    fd, temp_path = tempfile.mkstemp(prefix=".nau7802.", suffix=".tmp", dir=cal_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(calibration.to_dict(), handle, indent=2, sort_keys=True)
@@ -219,10 +293,8 @@ def save_calibration(
         os.replace(temp_path, target_path)
         _fsync_directory(cal_dir)
     except Exception:
-        try:
+        with suppress(OSError):
             os.unlink(temp_path)
-        except OSError:
-            pass
         raise
     return target_path
 
@@ -233,7 +305,7 @@ def load_calibration_file(data_dir: str = "../data") -> NAU7802Calibration | Non
     if not os.path.isfile(path):
         return None
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, encoding="utf-8") as handle:
             payload = json.load(handle)
         return NAU7802Calibration.from_dict(payload, default_source="file")
     except (OSError, ValueError, TypeError) as exc:
@@ -267,8 +339,10 @@ def load_calibration_from_env(
     raw_sps = (env.get(ENV_SAMPLE_RATE_SPS) or "").strip()
     try:
         return NAU7802Calibration(
-            calibration_factor=raw_factor,
-            zero_offset=raw_zero,
+            calibration_factor=_parse_finite_float(
+                raw_factor, ENV_CALIBRATION_FACTOR, allow_zero=False
+            ),
+            zero_offset=_parse_finite_float(raw_zero, ENV_ZERO_OFFSET, allow_zero=True),
             gain=int(raw_gain) if raw_gain else DEFAULT_GAIN,
             ldo_volts=float(raw_ldo) if raw_ldo else DEFAULT_LDO_VOLTS,
             sample_rate_sps=int(raw_sps) if raw_sps else DEFAULT_SAMPLE_RATE_SPS,
@@ -285,7 +359,7 @@ def _load_legacy_fallback_file(
     if not fallback_file or not os.path.isfile(fallback_file):
         return None, None
     try:
-        with open(fallback_file, "r", encoding="utf-8") as handle:
+        with open(fallback_file, encoding="utf-8") as handle:
             payload = json.load(handle)
         if not isinstance(payload, Mapping):
             return None, None
@@ -356,6 +430,15 @@ def resolve_calibration(
             "or fallback configuration."
         )
 
+    if resolved_gain is None:
+        env = os.environ if environ is None else environ
+        raw_env_gain = (env.get(ENV_GAIN) or "").strip()
+        if raw_env_gain:
+            try:
+                resolved_gain = _parse_gain(int(raw_env_gain))
+            except (ValueError, TypeError) as exc:
+                logging.warning("Ignoring invalid %s=%r: %s", ENV_GAIN, raw_env_gain, exc)
+
     final_gain = resolved_gain if resolved_gain is not None else LEGACY_FALLBACK_GAIN
     logging.warning(
         "No per-device NAU7802 calibration file found; falling back to factor=%s "
@@ -384,7 +467,7 @@ def update_zero_offset(
     updated = replace(
         calibration,
         zero_offset=_parse_finite_float(new_zero_offset, "zero_offset", allow_zero=True),
-        tared_at_utc=_utc_now_iso(),
+        tared_at_utc=utc_now_iso(),
         source="tare_only" if calibration.source == "fallback" else calibration.source,
     )
     if persist:

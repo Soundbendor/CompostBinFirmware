@@ -5,10 +5,9 @@ from __future__ import annotations
 import os
 import sys
 
-from drivers.sensors.NAU7802 import ScaleFilter
 from drivers.sensors.nau7802_chip import NAU7802Chip, NAU7802Error
 from helpers.i2c_lock import DEFAULT_I2C_LOCK_PATH, I2CBusLock
-from helpers.nau7802_calibration import resolve_calibration
+from helpers.nau7802_calibration import ScaleFilter, resolve_calibration
 
 
 def main() -> int:
@@ -34,7 +33,7 @@ def main() -> int:
             )
             print(f"Connected to NAU7802 (revision=0x{rev:02x})")
             while True:
-                raw = chip.wait_and_read(timeout_s=max(0.5, 4.0 / cal.sample_rate_sps))
+                raw = chip.wait_and_read()
                 scale_filter.add(raw)
                 avg_raw = scale_filter.trimmed_mean()
                 mass_g = cal.raw_to_grams(avg_raw)

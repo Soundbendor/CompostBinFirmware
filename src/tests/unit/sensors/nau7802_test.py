@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from collections import deque
-from contextlib import contextmanager
 import io
 import json
-from multiprocessing import Value
-from pathlib import Path
 import pickle
-from types import SimpleNamespace
+from collections import deque
+from pathlib import Path
 
 import pytest
 
-from drivers.sensors.NAU7802 import NAU7802, ScaleFilter
+import tools.calibrate_load_cell as calibrate_load_cell
+from drivers.sensors.NAU7802 import (
+    ACTIVE_LOOP_TIME_S,
+    IDLE_LOOP_TIME_S,
+    NAU7802,
+    ScaleFilter,
+)
 from drivers.sensors.nau7802_chip import (
     ADC_CHOPPER_DISABLED,
     BIT_CTRL2_CAL_ERROR,
@@ -25,14 +28,9 @@ from drivers.sensors.nau7802_chip import (
     BIT_PU_CTRL_PUD,
     BIT_PU_CTRL_PUR,
     BIT_PU_CTRL_RR,
-    CalibrationMode,
     DEVICE_ADDRESS,
     EXPECTED_REVISION_CODE,
-    NAU7802CalibrationError,
-    NAU7802Chip,
-    NAU7802IOError,
-    NAU7802SaturationError,
-    NAU7802TimeoutError,
+    MIN_SAMPLE_TIMEOUT_S,
     REG_ADC,
     REG_ADCO_B2,
     REG_CTRL1,
@@ -40,6 +38,12 @@ from drivers.sensors.nau7802_chip import (
     REG_DEVICE_REV,
     REG_PGA_PWR,
     REG_PU_CTRL,
+    CalibrationMode,
+    NAU7802CalibrationError,
+    NAU7802Chip,
+    NAU7802IOError,
+    NAU7802SaturationError,
+    NAU7802TimeoutError,
 )
 from helpers.i2c_lock import I2CBusLock
 from helpers.nau7802_calibration import (
@@ -120,9 +124,7 @@ class FakeSMBus:
             raise OSError("NACK")
         return 0
 
-    def read_byte_data(
-        self, i2c_addr: int, register: int, force: bool | None = None
-    ) -> int:
+    def read_byte_data(self, i2c_addr: int, register: int, force: bool | None = None) -> int:
         if i2c_addr != DEVICE_ADDRESS or self.fail_on_read:
             raise OSError("I2C read NACK")
         val = self.regs.get(register, 0)
@@ -235,7 +237,8 @@ def test_chip_initialize_writes_datasheet_registers_and_flushes():
     assert bus.regs[REG_PGA_PWR] & (1 << BIT_PGA_PWR_CAP_EN)
     # 5 readings flushed, next reading is 99999
     assert chip.read_raw() == 99999
-    assert lock.entries == lock.exits and lock.entries > 0
+    assert lock.entries == lock.exits
+    assert lock.entries > 0
     assert not lock.held
 
 
@@ -295,12 +298,11 @@ def test_chip_raises_on_timeouts_and_calibration_error():
         clock.sleep(dt)
 
     bus_cr = FakeSMBus(cr_ready_pattern=[False] * 50)
-    chip_cr = NAU7802Chip(
-        bus=bus_cr, lock=lock, clock=clock.monotonic, sleeper=tracking_sleep
-    )
+    chip_cr = NAU7802Chip(bus=bus_cr, lock=lock, clock=clock.monotonic, sleeper=tracking_sleep)
     with pytest.raises(NAU7802TimeoutError, match="conversion"):
         chip_cr.wait_and_read(timeout_s=0.05, poll_interval_s=0.01)
-    assert sleep_lock_states and all(held is False for held in sleep_lock_states)
+    assert sleep_lock_states
+    assert all(held is False for held in sleep_lock_states)
 
 
 def test_chip_close_powers_down_and_closes_only_owned_bus():
@@ -380,9 +382,7 @@ def test_calibration_validation_rejects_zero_factor_and_missing_gain(tmp_path):
 
 def test_calibration_resolution_precedence_file_env_fallback(tmp_path):
     fallback_json = tmp_path / "CalibrationDetails.json"
-    fallback_json.write_text(
-        json.dumps({"NAU7802_CALIBRATION_FACTOR": 42.1825}), encoding="utf-8"
-    )
+    fallback_json.write_text(json.dumps({"NAU7802_CALIBRATION_FACTOR": 42.1825}), encoding="utf-8")
 
     # 3. Fallback when neither file nor env exists -> uses legacy GAIN_16
     cal_fallback = resolve_calibration(
@@ -540,6 +540,7 @@ def test_driver_explicit_tare_and_safe_internal_recal(tmp_path):
     driver.measure()
     assert not driver.getEvent("RECALIBRATE_INTERNAL").is_set()
     assert driver.data["weight"].value == pytest.approx(100.0)
+    assert driver.calibration is not None
     assert driver.calibration.zero_offset == pytest.approx(50000.0)
 
     # Explicit empty-bin TARE updates zero_offset to 60000, persists, and zeroes weight immediately
@@ -563,8 +564,8 @@ def test_bench_calibration_two_point_workflow_and_qc_csv(tmp_path):
     # Theoretical 20kg, 2.0 mV/V cell at GAIN_64 -> 107.374 counts/g
     expected = expected_counts_per_gram(capacity_g=20000.0, mv_per_v=2.0, gain=64)
     zero_raw = 50_000
-    loaded_raw = int(round(zero_raw + expected * 2000.0))
-    verify_raw = int(round(zero_raw + expected * 1000.0))
+    loaded_raw = round(zero_raw + expected * 2000.0)
+    verify_raw = round(zero_raw + expected * 1000.0)
 
     # 5 flush + 10 zero + 10 loaded + 10 rtz + 10 verify
     readings = (
@@ -614,9 +615,7 @@ def test_bench_calibration_rejects_small_mass_reversed_wiring_and_rtz_drift(tmp_
 
     # Small mass rejected by default
     with pytest.raises(ValueError, match="recommended minimum"):
-        run_bench_calibration(
-            chip, data_dir=str(tmp_path), mass_g=100.0, prompt_fn=lambda _: ""
-        )
+        run_bench_calibration(chip, data_dir=str(tmp_path), mass_g=100.0, prompt_fn=lambda _: "")
 
     # Reversed wiring (loaded < zero) rejected
     bus_rev = FakeSMBus(readings=[50_000] * 5 + [50_000] * 10 + [10_000] * 10)
@@ -632,9 +631,7 @@ def test_bench_calibration_rejects_small_mass_reversed_wiring_and_rtz_drift(tmp_
         )
 
     # Excessive return-to-zero drift (> 3g) rejected before saving
-    bus_drift = FakeSMBus(
-        readings=[50_000] * 5 + [50_000] * 10 + [250_000] * 10 + [51_000] * 10
-    )
+    bus_drift = FakeSMBus(readings=[50_000] * 5 + [50_000] * 10 + [250_000] * 10 + [51_000] * 10)
     chip_drift = NAU7802Chip(bus=bus_drift, clock=clock.monotonic, sleeper=clock.sleep)
     with pytest.raises(ValueError, match="Return-to-zero error"):
         run_bench_calibration(
@@ -748,3 +745,98 @@ def test_bench_calibration_rtz_warns_on_settle_timeout_and_validates_thresholds(
         run_bench_calibration(chip, data_dir=str(tmp_path), settle_stddev_g=-1.0)
     with pytest.raises(ValueError, match="max_settle_s"):
         run_bench_calibration(chip, data_dir=str(tmp_path), max_settle_s=-0.5)
+
+
+def test_driver_recovers_after_initial_init_failure_and_uses_unpaced_loop_time(tmp_path):
+    cal = NAU7802Calibration(
+        calibration_factor=100.0,
+        zero_offset=50_000.0,
+        gain=64,
+        sample_rate_sps=10,
+        source="bench_two_point",
+    )
+    save_calibration(cal, data_dir=str(tmp_path))
+
+    clock = FakeClock()
+    bus = FakeSMBus(readings=[60_000] * 30, ack=False)
+    driver = NAU7802(
+        data_dir=str(tmp_path),
+        chip_factory=lambda **kw: NAU7802Chip(bus=bus, **kw),
+        i2c_lock=RecordingLock(),
+        seed_samples=3,
+        reconnect_backoff_s=5.0,
+        clock=clock.monotonic,
+        sleeper=clock.sleep,
+    )
+    driver.testing = True
+    driver.createDataDict()
+
+    assert driver.initialize() is False
+    assert driver.loopTime == IDLE_LOOP_TIME_S
+    assert driver._consecutive_errors == 0
+
+    bus.ack = True
+    driver.measure()
+    assert driver.initialized is True
+    assert driver.loopTime == ACTIVE_LOOP_TIME_S
+    assert driver.loopTime < (1.0 / cal.sample_rate_sps)
+    assert driver.data["healthy"].value == 1
+    assert driver.data["weight"].value == pytest.approx(100.0)
+
+
+def test_bench_calibration_tare_only_saves_once_and_leaves_rtz_none(tmp_path, monkeypatch):
+    data_dir = str(tmp_path / "data")
+    existing = NAU7802Calibration(
+        calibration_factor=168.73,
+        zero_offset=50_000.0,
+        gain=64,
+        source="bench_two_point",
+    )
+    save_calibration(existing, data_dir=data_dir)
+
+    save_calls: list[NAU7802Calibration] = []
+    real_save = calibrate_load_cell.save_calibration
+
+    def spy_save(cal: NAU7802Calibration, *, data_dir: str = "../data") -> str:
+        save_calls.append(cal)
+        return real_save(cal, data_dir=data_dir)
+
+    monkeypatch.setattr(calibrate_load_cell, "save_calibration", spy_save)
+
+    clock = FakeClock()
+    bus = FakeSMBus(readings=[52_000] * 20)
+    chip = NAU7802Chip(bus=bus, clock=clock.monotonic, sleeper=clock.sleep)
+
+    result = run_bench_calibration(
+        chip,
+        data_dir=data_dir,
+        tare_only=True,
+        sample_count=10,
+        prompt_fn=lambda _: "",
+        output=io.StringIO(),
+    )
+
+    assert len(save_calls) == 1
+    assert result.return_to_zero_error_g is None
+
+
+def test_resolve_calibration_honors_env_gain_in_fallback_mode(tmp_path):
+    fallback_json = tmp_path / "CalibrationDetails.json"
+    fallback_json.write_text(json.dumps({"NAU7802_CALIBRATION_FACTOR": 42.1825}), encoding="utf-8")
+    cal = resolve_calibration(
+        data_dir=str(tmp_path),
+        fallback_file=str(fallback_json),
+        environ={ENV_GAIN: "64"},
+    )
+    assert cal.source == "fallback"
+    assert cal.gain == 64
+
+
+def test_chip_wait_and_read_default_timeout_covers_mlx_lock_hold():
+    clock = FakeClock()
+    bus = FakeSMBus(cr_ready_pattern=[False] * 500)
+    chip = NAU7802Chip(bus=bus, clock=clock.monotonic, sleeper=clock.sleep)
+    start = clock.now
+    with pytest.raises(NAU7802TimeoutError, match=f"{MIN_SAMPLE_TIMEOUT_S:.3f}s"):
+        chip.wait_and_read()
+    assert (clock.now - start) >= MIN_SAMPLE_TIMEOUT_S

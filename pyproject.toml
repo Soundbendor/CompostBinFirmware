@@ -65,6 +65,10 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+"src/drivers/MainController.py" = [
+    "N802",  # legacy public camelCase methods
+    "N806",  # legacy camelCase local variables
+]
 "src/tests/**/*.py" = [
     "PT009",  # existing tests use unittest.TestCase assertions
     "PT027",  # existing tests use self.assertRaises

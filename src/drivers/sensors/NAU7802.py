@@ -14,13 +14,13 @@ Provides:
 
 from __future__ import annotations
 
-from collections import deque
-from contextlib import AbstractContextManager
 import logging
 import math
-from multiprocessing import Event, Value
 import time
-from typing import Any, Callable, Mapping
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, suppress
+from multiprocessing import Event, Value
+from typing import Any
 
 from drivers.DriverBase import DriverBase
 from drivers.sensors.nau7802_chip import (
@@ -31,15 +31,20 @@ from drivers.sensors.nau7802_chip import (
 )
 from helpers.i2c_lock import DEFAULT_I2C_LOCK_PATH, I2CBusLock
 from helpers.nau7802_calibration import (
+    DEFAULT_MIN_SETTLE_SAMPLES,
+    DEFAULT_TRIM_FRACTION,
+    DEFAULT_WINDOW_SIZE,
     NAU7802Calibration,
+    ScaleFilter,
     resolve_calibration,
+    sample_settled_window,
     save_calibration,
     update_zero_offset,
+    utc_now_iso,
 )
 
-DEFAULT_WINDOW_SIZE = 20
-DEFAULT_MIN_SETTLE_SAMPLES = 10
-DEFAULT_TRIM_FRACTION = 0.2
+ACTIVE_LOOP_TIME_S = 0.005
+IDLE_LOOP_TIME_S = 0.05
 DEFAULT_SETTLE_STDDEV_G = 2.0
 DEFAULT_MAX_CONSECUTIVE_ERRORS = 5
 DEFAULT_RECONNECT_BACKOFF_S = 5.0
@@ -47,60 +52,21 @@ DEFAULT_SEED_SAMPLES = 5
 DEFAULT_TARE_SAMPLES = 30
 DEFAULT_CALIBRATION_MASS_G = 2000.0
 
-
-class ScaleFilter:
-    """Rolling trimmed-mean outlier filter and recent-window settling detector."""
-
-    def __init__(
-        self,
-        *,
-        window_size: int = DEFAULT_WINDOW_SIZE,
-        min_settle_samples: int = DEFAULT_MIN_SETTLE_SAMPLES,
-        trim_fraction: float = DEFAULT_TRIM_FRACTION,
-    ) -> None:
-        if window_size < 1:
-            raise ValueError("window_size must be >= 1")
-        if min_settle_samples < 1 or min_settle_samples > window_size:
-            raise ValueError("min_settle_samples must be in [1, window_size]")
-        if not (0.0 <= trim_fraction < 0.5):
-            raise ValueError("trim_fraction must be in [0.0, 0.5)")
-        self.window_size = window_size
-        self.min_settle_samples = min_settle_samples
-        self.trim_fraction = trim_fraction
-        self._samples: deque[int] = deque(maxlen=window_size)
-
-    def add(self, raw_counts: int) -> None:
-        self._samples.append(int(raw_counts))
-
-    def clear(self) -> None:
-        self._samples.clear()
-
-    def __len__(self) -> int:
-        return len(self._samples)
-
-    @property
-    def has_settle_window(self) -> bool:
-        return len(self._samples) >= self.min_settle_samples
-
-    def trimmed_mean(self) -> float:
-        if not self._samples:
-            raise ValueError("ScaleFilter has no samples")
-        ordered = sorted(self._samples)
-        trim = int(len(ordered) * self.trim_fraction)
-        if trim > 0 and (len(ordered) - 2 * trim) >= 1:
-            core = ordered[trim:-trim]
-        else:
-            core = ordered
-        return sum(core) / len(core)
-
-    def recent_stddev(self) -> float:
-        """Return population standard deviation over the most recent settle window."""
-        if len(self._samples) < 2:
-            return 0.0
-        recent = list(self._samples)[-self.min_settle_samples :]
-        mean = sum(recent) / len(recent)
-        variance = sum((x - mean) ** 2 for x in recent) / len(recent)
-        return math.sqrt(variance)
+__all__ = [
+    "ACTIVE_LOOP_TIME_S",
+    "DEFAULT_CALIBRATION_MASS_G",
+    "DEFAULT_MAX_CONSECUTIVE_ERRORS",
+    "DEFAULT_MIN_SETTLE_SAMPLES",
+    "DEFAULT_RECONNECT_BACKOFF_S",
+    "DEFAULT_SEED_SAMPLES",
+    "DEFAULT_SETTLE_STDDEV_G",
+    "DEFAULT_TARE_SAMPLES",
+    "DEFAULT_TRIM_FRACTION",
+    "DEFAULT_WINDOW_SIZE",
+    "IDLE_LOOP_TIME_S",
+    "NAU7802",
+    "ScaleFilter",
+]
 
 
 class NAU7802(DriverBase):
@@ -162,14 +128,8 @@ class NAU7802(DriverBase):
         )
         self.chip: NAU7802Chip | None = None
         self.calibration: NAU7802Calibration | None = None
-        self.collectedData = 0.0
-        self.lastWeight = 0.0
         self._consecutive_errors = 0
         self._last_reconnect_at: float | None = None
-
-        # How much additional weight triggers WEIGHT_CHANGE when enabled
-        self.WEIGHT_THRESHOLD = 1.5
-        self.weightDetectedLastTime = False
 
         self.events = {
             "WEIGHT_CHANGE": Event(),
@@ -182,21 +142,24 @@ class NAU7802(DriverBase):
         if getattr(self, "data", None) and key in self.data:
             self.data[key].value = value
 
+    def _close_chip(self, *, context: str | None = None) -> None:
+        chip = self.chip
+        self.chip = None
+        if chip is None:
+            return
+        if context is not None:
+            try:
+                chip.close()
+            except (NAU7802Error, OSError) as exc:
+                logging.warning("Error closing NAU7802 chip%s: %s", context, exc)
+        else:
+            with suppress(NAU7802Error, OSError):
+                chip.close()
+
     def _build_chip(self) -> NAU7802Chip:
-        lock = (
-            self._i2c_lock
-            if self._i2c_lock is not None
-            else I2CBusLock(self._lock_path)
-        )
-        if self._chip_factory is not None:
-            return self._chip_factory(
-                bus_number=self._bus_number,
-                address=self._address,
-                lock=lock,
-                clock=self._clock,
-                sleeper=self._sleep,
-            )
-        return NAU7802Chip(
+        lock = self._i2c_lock if self._i2c_lock is not None else I2CBusLock(self._lock_path)
+        factory = self._chip_factory or NAU7802Chip
+        return factory(
             bus_number=self._bus_number,
             address=self._address,
             lock=lock,
@@ -204,27 +167,13 @@ class NAU7802(DriverBase):
             sleeper=self._sleep,
         )
 
-    def _sample_timeout_s(self) -> float:
-        sps = self.calibration.sample_rate_sps if self.calibration else 10
-        return max(0.5, 4.0 / sps)
-
-    def _poll_interval_s(self) -> float:
-        sps = self.calibration.sample_rate_sps if self.calibration else 10
-        return min(0.02, max(0.002, 0.2 / sps))
-
     def _publish_filter_state(self) -> float:
         assert self.calibration is not None
         avg_raw = self._filter.trimmed_mean()
         weight_g = self.calibration.raw_to_grams(avg_raw)
-        stddev_g = abs(
-            self._filter.recent_stddev() / self.calibration.calibration_factor
-        )
-        settled = int(
-            self._filter.has_settle_window and stddev_g <= self.settle_stddev_g
-        )
+        stddev_g = abs(self._filter.recent_stddev() / self.calibration.calibration_factor)
+        settled = int(self._filter.has_settle_window and stddev_g <= self.settle_stddev_g)
 
-        self.lastWeight = self.collectedData
-        self.collectedData = weight_g
         self._set_shared("weight", weight_g)
         self._set_shared("raw_adc", avg_raw)
         self._set_shared("weight_stddev", stddev_g)
@@ -235,13 +184,8 @@ class NAU7802(DriverBase):
         if self.chip is None or self.seed_samples <= 0:
             return
         self._filter.clear()
-        timeout_s = self._sample_timeout_s()
-        poll_s = self._poll_interval_s()
         for _ in range(self.seed_samples):
-            raw = self.chip.wait_and_read(
-                timeout_s=timeout_s, poll_interval_s=poll_s
-            )
-            self._filter.add(raw)
+            self._filter.add(self.chip.wait_and_read())
         self._publish_filter_state()
 
     def initialize(self) -> bool:
@@ -258,15 +202,15 @@ class NAU7802(DriverBase):
             )
         except ValueError as exc:
             logging.error("NAU7802 calibration configuration invalid: %s", exc)
+            self.setLoopTime(IDLE_LOOP_TIME_S)
             self.initialized = False
             self._set_shared("initialized", 0)
             self._set_shared("healthy", 0)
             return False
 
-        self.setLoopTime(1.0 / self.calibration.sample_rate_sps)
-        chip = self._build_chip()
+        self.chip = self._build_chip()
         try:
-            revision = chip.initialize(
+            revision = self.chip.initialize(
                 gain=self.calibration.gain,
                 ldo_volts=self.calibration.ldo_volts,
                 sample_rate_sps=self.calibration.sample_rate_sps,
@@ -277,22 +221,19 @@ class NAU7802(DriverBase):
                     revision,
                     EXPECTED_REVISION_CODE,
                 )
-            self.chip = chip
             self._consecutive_errors = 0
             self._seed_initial_window()
         except (NAU7802Error, ValueError, OSError) as exc:
             logging.error("Failed to initialize NAU7802: %s", exc)
-            try:
-                chip.close()
-            except Exception:
-                pass
-            self.chip = None
+            self._close_chip()
+            self.setLoopTime(IDLE_LOOP_TIME_S)
             self.initialized = False
             self._set_shared("initialized", 0)
             self._set_shared("healthy", 0)
             self._set_shared("settled", 0)
             return False
 
+        self.setLoopTime(ACTIVE_LOOP_TIME_S)
         self.initialized = True
         self._set_shared("initialized", 1)
         self._set_shared("healthy", 1)
@@ -314,12 +255,7 @@ class NAU7802(DriverBase):
         ):
             return False
         self._last_reconnect_at = now
-        if self.chip is not None:
-            try:
-                self.chip.close()
-            except Exception:
-                pass
-            self.chip = None
+        self._close_chip()
         logging.info("Attempting NAU7802 recovery re-initialization...")
         return self.initialize()
 
@@ -346,36 +282,24 @@ class NAU7802(DriverBase):
     def measure(self) -> None:
         """Process control events or acquire one paced conversion into the filter."""
         if not self.initialized or self.chip is None or self.calibration is None:
-            if self._consecutive_errors >= self.max_consecutive_errors:
-                self._try_reconnect()
+            self._try_reconnect()
             return
 
-        if self.getEvent("CALIBRATE").is_set():
-            try:
-                self.calibrate()
-            finally:
-                self.getEvent("CALIBRATE").clear()
-            return
-
-        if self.getEvent("TARE").is_set():
-            try:
-                self.tareScale()
-            finally:
-                self.getEvent("TARE").clear()
-            return
-
-        if self.getEvent("RECALIBRATE_INTERNAL").is_set():
-            try:
-                self.recalibrate_internal()
-            finally:
-                self.getEvent("RECALIBRATE_INTERNAL").clear()
-            return
+        for event_name, handler in (
+            ("CALIBRATE", self.calibrate),
+            ("TARE", self.tareScale),
+            ("RECALIBRATE_INTERNAL", self.recalibrate_internal),
+        ):
+            event = self.getEvent(event_name)
+            if event.is_set():
+                try:
+                    handler()
+                finally:
+                    event.clear()
+                return
 
         try:
-            raw = self.chip.wait_and_read(
-                timeout_s=self._sample_timeout_s(),
-                poll_interval_s=self._poll_interval_s(),
-            )
+            raw = self.chip.wait_and_read()
         except NAU7802Error as exc:
             self._record_read_error(exc)
             return
@@ -385,23 +309,7 @@ class NAU7802(DriverBase):
         self._filter.add(raw)
         self._publish_filter_state()
 
-    def _collect_trimmed_raw(self, sample_count: int) -> float:
-        if self.chip is None:
-            raise NAU7802Error("NAU7802 chip is not initialized")
-        collector = ScaleFilter(
-            window_size=sample_count,
-            min_settle_samples=min(sample_count, DEFAULT_MIN_SETTLE_SAMPLES),
-            trim_fraction=self._filter.trim_fraction,
-        )
-        timeout_s = self._sample_timeout_s()
-        poll_s = self._poll_interval_s()
-        for _ in range(sample_count):
-            collector.add(
-                self.chip.wait_and_read(timeout_s=timeout_s, poll_interval_s=poll_s)
-            )
-        return collector.trimmed_mean()
-
-    def tareScale(self) -> bool:
+    def tareScale(self) -> bool:  # noqa: N802
         """Explicitly zero the scale (bin must be empty) and persist zero_offset."""
         if not self.initialized or self.chip is None or self.calibration is None:
             logging.error("Cannot tare NAU7802: sensor is not initialized")
@@ -409,7 +317,11 @@ class NAU7802(DriverBase):
 
         logging.info("Taring NAU7802 across %d samples...", self.tare_samples)
         try:
-            zero_raw = self._collect_trimmed_raw(self.tare_samples)
+            zero_raw, _, _ = sample_settled_window(
+                self.chip,
+                self.tare_samples,
+                trim_fraction=self._filter.trim_fraction,
+            )
             self.calibration = update_zero_offset(
                 self.calibration,
                 zero_raw,
@@ -421,8 +333,6 @@ class NAU7802(DriverBase):
             return False
 
         self._filter.clear()
-        self.lastWeight = self.collectedData
-        self.collectedData = 0.0
         self._set_shared("weight", 0.0)
         self._set_shared("raw_adc", zero_raw)
         self._set_shared("weight_stddev", 0.0)
@@ -443,11 +353,7 @@ class NAU7802(DriverBase):
             logging.error("Cannot run internal AFE calibration: NAU7802 not initialized")
             return False
         try:
-            self.chip.calibrate_internal(
-                timeout_s=1.0,
-                flush_samples=5,
-                sample_timeout_s=self._sample_timeout_s(),
-            )
+            self.chip.calibrate_internal(timeout_s=1.0, flush_samples=5)
             self._seed_initial_window()
         except NAU7802Error as exc:
             logging.error("NAU7802 internal AFE recalibration failed: %s", exc)
@@ -466,22 +372,23 @@ class NAU7802(DriverBase):
         if mass_g <= 0:
             raise ValueError("Calibration mass_g must be positive")
 
-        logging.info(
-            "Remove any weight present on the scale. Waiting 10 seconds before zero..."
-        )
+        logging.info("Remove any weight present on the scale. Waiting 10 seconds before zero...")
         self._sleep(10)
         if not self.tareScale():
             return False
 
-        logging.info(
-            "Place %.1f g reference weight on scale. Waiting 10 seconds...", mass_g
-        )
+        logging.info("Place %.1f g reference weight on scale. Waiting 10 seconds...", mass_g)
         self._sleep(10)
         try:
-            loaded_raw = self._collect_trimmed_raw(self.tare_samples)
+            loaded_raw, _, _ = sample_settled_window(
+                self.chip,
+                self.tare_samples,
+                trim_fraction=self._filter.trim_fraction,
+            )
             factor = (loaded_raw - self.calibration.zero_offset) / float(mass_g)
             if factor == 0.0 or not math.isfinite(factor):
                 raise ValueError(f"Invalid computed calibration factor: {factor!r}")
+            now_iso = utc_now_iso()
             updated = NAU7802Calibration(
                 calibration_factor=factor,
                 zero_offset=self.calibration.zero_offset,
@@ -489,6 +396,8 @@ class NAU7802(DriverBase):
                 ldo_volts=self.calibration.ldo_volts,
                 sample_rate_sps=self.calibration.sample_rate_sps,
                 calibration_mass_g=float(mass_g),
+                calibrated_at_utc=now_iso,
+                tared_at_utc=now_iso,
                 source="driver_calibrate",
             )
             save_calibration(updated, data_dir=self._data_dir)
@@ -506,17 +415,7 @@ class NAU7802(DriverBase):
         )
         return True
 
-    def determineEventState(self) -> None:
-        if (
-            abs(self.collectedData - self.lastWeight) > self.WEIGHT_THRESHOLD
-            and not self.weightDetectedLastTime
-        ):
-            self.getEvent("WEIGHT_CHANGE").set()
-            self.weightDetectedLastTime = True
-        elif self.weightDetectedLastTime:
-            self.weightDetectedLastTime = False
-
-    def createDataDict(self):
+    def createDataDict(self) -> dict[str, Any]:  # noqa: N802
         self.data = {
             "weight": Value("d", 0.0),
             "weight_delta": Value("d", 0.0),
@@ -529,13 +428,7 @@ class NAU7802(DriverBase):
         return self.data
 
     def kill(self) -> None:
-        chip = self.chip
-        self.chip = None
-        if chip is not None:
-            try:
-                chip.close()
-            except Exception as exc:
-                logging.warning("Error closing NAU7802 chip: %s", exc)
+        self._close_chip(context="")
         self.initialized = False
         self._set_shared("initialized", 0)
         self._set_shared("healthy", 0)

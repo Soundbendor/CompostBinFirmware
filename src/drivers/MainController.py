@@ -5,13 +5,14 @@ Provides the top level of the whole system so individual components can be utili
 """
 
 import json
+import logging
 import os
 import time
 import uuid
-import logging
+from contextlib import suppress
 from multiprocessing import Pipe, Queue
 
-from drivers.BalenaTagReporter import BalenaTagReporter, SERIAL_TAG_KEY
+from drivers.BalenaTagReporter import SERIAL_TAG_KEY, BalenaTagReporter
 from drivers.DriverManager import DriverManager
 from drivers.NetworkDriver import BluetoothDriver, WiFiManager
 from drivers.sensors.AsyncPublisher import AsyncPublisher
@@ -26,7 +27,7 @@ from drivers.sensors.RealsenseCamera import RealsenseCam
 from drivers.sensors.SoundController import SoundController
 
 # Additional Helper Methods
-from helpers import CalibrationLoader, Logging, read_cpu_serial
+from helpers import CalibrationLoader, read_cpu_serial
 from helpers.audio_dsp import TARGET_SAMPLE_RATE
 
 _PLACEHOLDER_SERIALS = frozenset({"", "0000000000000000", "ERROR000000000"})
@@ -48,14 +49,10 @@ def _is_valid_serial(serial: str | None) -> bool:
         return False
     if candidate.upper().startswith("ERROR"):
         return False
-    if set(candidate) == {"0"}:
-        return False
-    return True
+    return set(candidate) != {"0"}
 
 
-def _validate_capture_result(
-    result: object, required_keys: frozenset[str]
-) -> str | None:
+def _validate_capture_result(result: object, required_keys: frozenset[str]) -> str | None:
     """Return an error description if a capture pipe payload is invalid, else None."""
     if not isinstance(result, dict):
         return f"unexpected payload {result!r}"
@@ -65,9 +62,7 @@ def _validate_capture_result(
     if missing:
         return f"missing keys: {', '.join(missing)}"
     invalid = sorted(
-        key
-        for key in required_keys
-        if not isinstance(result[key], str) or not result[key].strip()
+        key for key in required_keys if not isinstance(result[key], str) or not result[key].strip()
     )
     if invalid:
         return f"invalid file paths for keys: {', '.join(invalid)}"
@@ -78,6 +73,8 @@ class MainController:
     """
     Create a new instance of our main controlller
     """
+
+    _lastCapturedWeight: float = 0.0  # noqa: N815
 
     def __init__(self) -> None:
         self.is_initialized = False
@@ -113,9 +110,7 @@ class MainController:
             LidSwitch(),
             RealsenseCam(realsenseControllerConenction),
             SoundController(self.soundControllerQueue, self.isMuted),
-            AsyncPublisher(
-                self.publisherQueue, pretranscribeQueue=self.pretranscribeQueue
-            ),
+            AsyncPublisher(self.publisherQueue, pretranscribeQueue=self.pretranscribeQueue),
             BluetoothDriver(self.isMuted),
         )
 
@@ -138,9 +133,7 @@ class MainController:
         # TODO: Check that sensors have successfully calibrated at startup time
         if not self.manager.isBMECalibrated:
             # TODO: Fork a new job for burn-in curve, set timer to re-start BME688 sensor
-            logging.error(
-                "No BME688 sensor calibration curve found. Triggering 24hr burn-in"
-            )
+            logging.error("No BME688 sensor calibration curve found. Triggering 24hr burn-in")
             self.manager.setEvent("BME688.CALIBRATE")
 
         # Snapshot initial bin weight without boot-taring so existing compost mass is preserved.
@@ -184,11 +177,7 @@ class MainController:
         except KeyboardInterrupt:
             pass
 
-        if (
-            not self.isMuted
-            and not self.isBootFromUpdate
-            and bool(wifiState["internet_access"])
-        ):
+        if not self.isMuted and not self.isBootFromUpdate and bool(wifiState["internet_access"]):
             self.manager.setEvent("SoundController.CONNECTED_TO_WIFI")
             while self.manager.getEvent("SoundController.CONNECTED_TO_WIFI"):
                 time.sleep(0.1)
@@ -209,31 +198,20 @@ class MainController:
             time.sleep(0.25)
             captured = self.collectData()
             if captured:
-                self.startingWeight = getattr(
-                    self, "_lastCapturedWeight", self._snapshotWeight()
-                )
+                self.startingWeight = self._lastCapturedWeight
             self.manager.clearEvent("LidSwitch.LID_CLOSED")
 
         # If at any point we have lost our WiFi connection we want to tell the user that
-        if (
-            self.manager.getEvent("BluetoothDriver.LOST_WIFI_CONNECTION")
-            and not self.isMuted
-        ):
+        if self.manager.getEvent("BluetoothDriver.LOST_WIFI_CONNECTION") and not self.isMuted:
             self.manager.setEvent("SoundController.NO_WIFI")
             self.manager.clearEvent("BluetoothDriver.LOST_WIFI_CONNECTION")
 
         # If at any point we have lost our WiFi connection we want to tell the user that
-        if (
-            self.manager.getEvent("BluetoothDriver.GOT_WIFI_CONNECTION")
-            and not self.isMuted
-        ):
+        if self.manager.getEvent("BluetoothDriver.GOT_WIFI_CONNECTION") and not self.isMuted:
             self.manager.setEvent("SoundController.CONNECTED_TO_WIFI")
             self.manager.clearEvent("BluetoothDriver.GOT_WIFI_CONNECTION")
 
-        if (
-            self.manager.getEvent("BluetoothDriver.BLUETOOTH_STOPPED")
-            and not self.isMuted
-        ):
+        if self.manager.getEvent("BluetoothDriver.BLUETOOTH_STOPPED") and not self.isMuted:
             self.manager.setEvent("SoundController.BLUETOOTH_STOPPED")
             self.manager.clearEvent("BluetoothDriver.BLUETOOTH_STOPPED")
 
@@ -268,22 +246,22 @@ class MainController:
             time.sleep(CAMERA_LED_READY_POLL_SECONDS)
         return True
 
+    def _get_nau7802_data(self) -> dict:
+        return self.manager.getData()["NAU7802"]["data"]
+
     def _snapshotWeight(self) -> float:
-        data = self.manager.getData()
-        return float(data["NAU7802"]["data"]["weight"].value)
+        return float(self._get_nau7802_data()["weight"].value)
 
     def _waitForSettledWeight(self, timeout_s: float | None = None) -> float:
         """Wait for the load cell rolling window to settle and return one atomic snapshot."""
-        nau_data = self.manager.getData()["NAU7802"]["data"]
+        nau_data = self._get_nau7802_data()
         settled_flag = nau_data.get("settled")
         if settled_flag is None:
             time.sleep(LOAD_CELL_LEGACY_DEBOUNCE_SECONDS)
             return float(nau_data["weight"].value)
 
         budget = (
-            LOAD_CELL_SETTLE_TIMEOUT_SECONDS
-            if timeout_s is None
-            else max(0.0, float(timeout_s))
+            LOAD_CELL_SETTLE_TIMEOUT_SECONDS if timeout_s is None else max(0.0, float(timeout_s))
         )
         start = time.monotonic()
         min_wait_deadline = start + min(LOAD_CELL_MIN_SETTLE_WAIT_SECONDS, budget)
@@ -312,10 +290,8 @@ class MainController:
             for key, path in result.items():
                 if key == "error" or not isinstance(path, str) or not path:
                     continue
-                try:
+                with suppress(OSError):
                     os.remove(path)
-                except OSError:
-                    pass
 
     """
     Collect a sample from all of the sensors on the device
@@ -379,11 +355,7 @@ class MainController:
             if isinstance(sound_result, dict)
             else TARGET_SAMPLE_RATE
         )
-        if (
-            pretranscribe_queue is not None
-            and audio is not None
-            and getattr(audio, "size", 0) > 0
-        ):
+        if pretranscribe_queue is not None and audio is not None and getattr(audio, "size", 0) > 0:
             pretranscribe_queue.put((uid, audio, sample_rate))
 
         # Add the most recent batch of data to the publishing queue
@@ -394,8 +366,7 @@ class MainController:
         # next startingWeight from a single atomic snapshot.
         current_weight = self._waitForSettledWeight()
         weight_delta = current_weight - self.startingWeight
-        data = self.manager.getData()
-        data["NAU7802"]["data"]["weight_delta"].value = weight_delta
+        self._get_nau7802_data()["weight_delta"].value = weight_delta
 
         payload = self.manager.getJSON()
         payload["NAU7802"]["data"]["weight"] = current_weight
@@ -426,9 +397,7 @@ class MainController:
         try:
             reporter.set_state(serial.strip())
         except Exception as e:
-            logging.error(
-                f"Unexpected error while reporting device serial tag: {type(e).__name__}"
-            )
+            logging.error(f"Unexpected error while reporting device serial tag: {type(e).__name__}")
 
     """
     Shutdown device connected via the DriverManager
@@ -454,6 +423,6 @@ class MainController:
 
     def loadConfig(self):
         if os.path.exists("../data/config.json"):
-            with open("../data/config.json", "r") as inFile:
+            with open("../data/config.json") as inFile:
                 data = json.load(inFile)
                 self.isMuted = bool(data["muted"])
