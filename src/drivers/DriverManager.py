@@ -5,9 +5,12 @@ Proccess manager for each of our subsensor proccesses
 """
 
 import logging
-from time import time, sleep
-from multiprocessing.sharedctypes import Synchronized
+import os
+import signal
+from contextlib import suppress
 from multiprocessing import Pipe
+from multiprocessing.sharedctypes import Synchronized
+from time import sleep, time
 
 from drivers.DriverBase import DriverBase
 from drivers.ThreadedDriver import ThreadedDriver
@@ -252,3 +255,17 @@ class DriverManager:
     def kill(self):
         for proc in self.proccessList:
             proc.kill()
+            if hasattr(proc, "is_alive") and proc.is_alive() and hasattr(proc, "terminate"):
+                proc.terminate()
+        for proc in self.proccessList:
+            if hasattr(proc, "join"):
+                proc.join(timeout=2.0)
+            if (
+                hasattr(proc, "is_alive")
+                and proc.is_alive()
+                and getattr(proc, "pid", None) is not None
+            ):
+                with suppress(ProcessLookupError, OSError):
+                    os.kill(proc.pid, signal.SIGKILL)
+                if hasattr(proc, "join"):
+                    proc.join(timeout=0.5)

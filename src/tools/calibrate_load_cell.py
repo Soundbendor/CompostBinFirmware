@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import math
 import os
 import sys
 import time
-from typing import Callable, TextIO
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import TextIO
 
 from drivers.sensors.NAU7802 import ScaleFilter
 from drivers.sensors.nau7802_chip import (
@@ -53,6 +54,8 @@ MIN_RECOMMENDED_MASS_G = 500.0
 DEFAULT_MASS_G = 2000.0
 DEFAULT_SAMPLE_COUNT = 30
 DEFAULT_MAX_RETURN_TO_ZERO_G = 3.0
+DEFAULT_SETTLE_STDDEV_G = 1.0
+DEFAULT_SETTLE_TIMEOUT_S = 8.0
 DEFAULT_THEORETICAL_TOLERANCE = 0.25
 
 
@@ -68,12 +71,7 @@ class BenchCalibrationResult:
 
 
 def _utc_now_iso() -> str:
-    return (
-        datetime.now(timezone.utc)
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def expected_counts_per_gram(
@@ -91,7 +89,10 @@ def _sample_settled_window(
     sample_count: int,
     sample_rate_sps: int,
     trim_fraction: float = 0.2,
-) -> tuple[float, float]:
+    settle_stddev_counts: float | None = None,
+    max_settle_s: float = DEFAULT_SETTLE_TIMEOUT_S,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[float, float, bool]:
     collector = ScaleFilter(
         window_size=sample_count,
         min_settle_samples=sample_count,
@@ -101,7 +102,13 @@ def _sample_settled_window(
     poll_s = min(0.02, max(0.002, 0.2 / sample_rate_sps))
     for _ in range(sample_count):
         collector.add(chip.wait_and_read(timeout_s=timeout_s, poll_interval_s=poll_s))
-    return collector.trimmed_mean(), collector.recent_stddev()
+    if settle_stddev_counts is not None:
+        deadline = clock() + max_settle_s
+        while collector.recent_stddev() > settle_stddev_counts and clock() < deadline:
+            collector.add(chip.wait_and_read(timeout_s=timeout_s, poll_interval_s=poll_s))
+    stddev = collector.recent_stddev()
+    settled = settle_stddev_counts is None or stddev <= settle_stddev_counts
+    return collector.trimmed_mean(), stddev, settled
 
 
 def format_balena_backup_env(calibration: NAU7802Calibration) -> str:
@@ -182,6 +189,8 @@ def run_bench_calibration(
     allow_small_mass: bool = False,
     verify_return_to_zero: bool = True,
     max_return_to_zero_g: float = DEFAULT_MAX_RETURN_TO_ZERO_G,
+    settle_stddev_g: float = DEFAULT_SETTLE_STDDEV_G,
+    max_settle_s: float = DEFAULT_SETTLE_TIMEOUT_S,
     verify_mass_g: float | None = None,
     expected_capacity_g: float | None = None,
     expected_mv_per_v: float | None = None,
@@ -190,8 +199,16 @@ def run_bench_calibration(
     bin_label: str = "unlabeled-bin",
     prompt_fn: Callable[[str], str] = input,
     output: TextIO = sys.stdout,
+    clock: Callable[[], float] = time.monotonic,
 ) -> BenchCalibrationResult:
     """Execute the guided 2-point calibration or empty-bin tare workflow."""
+    if not math.isfinite(max_return_to_zero_g) or max_return_to_zero_g <= 0:
+        raise ValueError(f"max_return_to_zero_g must be positive, got {max_return_to_zero_g!r}")
+    if not math.isfinite(settle_stddev_g) or settle_stddev_g <= 0:
+        raise ValueError(f"settle_stddev_g must be positive, got {settle_stddev_g!r}")
+    if not math.isfinite(max_settle_s) or max_settle_s < 0:
+        raise ValueError(f"max_settle_s must be non-negative, got {max_settle_s!r}")
+
     if not tare_only:
         if mass_g <= 0 or not math.isfinite(mass_g):
             raise ValueError(f"Calibration mass must be positive, got {mass_g!r}")
@@ -233,8 +250,8 @@ def run_bench_calibration(
         "Step 1: Ensure the bin is EMPTY (liner installed, lid closed). "
         "Press Enter to measure zero offset..."
     )
-    zero_raw, zero_std = _sample_settled_window(
-        chip, sample_count=sample_count, sample_rate_sps=sample_rate_sps
+    zero_raw, zero_std, _ = _sample_settled_window(
+        chip, sample_count=sample_count, sample_rate_sps=sample_rate_sps, clock=clock
     )
     print(
         f"  Captured zero_offset={zero_raw:.2f} counts (stddev={zero_std:.2f} counts).",
@@ -264,8 +281,8 @@ def run_bench_calibration(
         f"Step 2: Place the certified {mass_g:.1f} g reference mass centered in the bin "
         "and close the lid. Press Enter to measure span..."
     )
-    loaded_raw, loaded_std = _sample_settled_window(
-        chip, sample_count=sample_count, sample_rate_sps=sample_rate_sps
+    loaded_raw, loaded_std, _ = _sample_settled_window(
+        chip, sample_count=sample_count, sample_rate_sps=sample_rate_sps, clock=clock
     )
     delta_counts = loaded_raw - zero_raw
     if delta_counts <= 0:
@@ -308,17 +325,33 @@ def run_bench_calibration(
         file=output,
     )
 
+    settle_stddev_counts = abs(settle_stddev_g * calibration.calibration_factor)
     return_err_g: float | None = None
     if verify_return_to_zero:
         prompt_fn(
             "Step 3: Remove the reference weight and close the lid. "
             "Press Enter to verify return-to-zero..."
         )
-        rtz_raw, _ = _sample_settled_window(
-            chip, sample_count=sample_count, sample_rate_sps=sample_rate_sps
+        rtz_raw, rtz_std, rtz_settled = _sample_settled_window(
+            chip,
+            sample_count=sample_count,
+            sample_rate_sps=sample_rate_sps,
+            settle_stddev_counts=settle_stddev_counts,
+            max_settle_s=max_settle_s,
+            clock=clock,
         )
         return_err_g = calibration.raw_to_grams(rtz_raw)
-        print(f"  Return-to-zero reading: {return_err_g:+.3f} g", file=output)
+        rtz_noise_g = abs(rtz_std / calibration.calibration_factor)
+        print(
+            f"  Return-to-zero reading: {return_err_g:+.3f} g (noise={rtz_noise_g:.3f} g)",
+            file=output,
+        )
+        if not rtz_settled:
+            print(
+                f"  WARNING: Return-to-zero reading did not settle below "
+                f"{settle_stddev_g:.2f} g within {max_settle_s:.1f} s.",
+                file=output,
+            )
         if abs(return_err_g) > max_return_to_zero_g:
             raise ValueError(
                 f"Return-to-zero error {return_err_g:+.3f} g exceeds "
@@ -332,8 +365,13 @@ def run_bench_calibration(
             f"Step 4: Place the {verify_mass_g:.1f} g verification weight and close the lid. "
             "Press Enter to check accuracy..."
         )
-        check_raw, _ = _sample_settled_window(
-            chip, sample_count=sample_count, sample_rate_sps=sample_rate_sps
+        check_raw, _, _ = _sample_settled_window(
+            chip,
+            sample_count=sample_count,
+            sample_rate_sps=sample_rate_sps,
+            settle_stddev_counts=settle_stddev_counts,
+            max_settle_s=max_settle_s,
+            clock=clock,
         )
         measured_g = calibration.raw_to_grams(check_raw)
         verify_err_g = measured_g - verify_mass_g
@@ -390,6 +428,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tare-only", action="store_true", help="Update only empty-bin zero_offset while preserving calibration_factor.")
     parser.add_argument("--skip-rtz", action="store_true", help="Skip return-to-zero verification step.")
     parser.add_argument("--max-rtz-g", type=float, default=DEFAULT_MAX_RETURN_TO_ZERO_G, help="Max allowed return-to-zero error in grams (default: 3.0).")
+    parser.add_argument("--settle-stddev-g", type=float, default=DEFAULT_SETTLE_STDDEV_G, help="Settling noise threshold in grams for RTZ/verification (default: 1.0).")
+    parser.add_argument("--settle-timeout-s", type=float, default=DEFAULT_SETTLE_TIMEOUT_S, help="Max extra seconds to wait for RTZ/verification settling (default: 8.0).")
     parser.add_argument("--verify-mass-g", type=float, default=None, help="Optional check weight in grams for post-calibration verification.")
     parser.add_argument("--expected-capacity-g", type=float, default=None, help="Load cell rated capacity in grams for theoretical sanity check.")
     parser.add_argument("--expected-mv-per-v", type=float, default=None, help="Load cell nominal sensitivity in mV/V for theoretical sanity check.")
@@ -419,6 +459,8 @@ def main(argv: list[str] | None = None) -> int:
                 allow_small_mass=args.allow_small_mass,
                 verify_return_to_zero=not args.skip_rtz,
                 max_return_to_zero_g=args.max_rtz_g,
+                settle_stddev_g=args.settle_stddev_g,
+                max_settle_s=args.settle_timeout_s,
                 verify_mass_g=args.verify_mass_g,
                 expected_capacity_g=args.expected_capacity_g,
                 expected_mv_per_v=args.expected_mv_per_v,

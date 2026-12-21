@@ -4,11 +4,17 @@ Will Richards, Oregon State University, 2023
 Provides a genric wrapper for converting generic drivers into its own driver proccess.
 """
 
+import signal
 from multiprocessing import Process, current_process
 from time import sleep
 
 from drivers.DriverBase import DriverBase
 from helpers import Logging
+
+
+def _handle_sigterm(signum: int, frame: object) -> None:
+    raise KeyboardInterrupt
+
 
 class ThreadedDriver(Process):
 
@@ -31,6 +37,7 @@ class ThreadedDriver(Process):
         # Configure real workers, but preserve the caller's handlers when run()
         # is invoked directly for in-process use or tests.
         if current_process() is self:
+            signal.signal(signal.SIGTERM, _handle_sigterm)
             Logging(verbose=True)
         try:
             self.driver.initialize()

@@ -674,3 +674,77 @@ def test_bench_calibration_tare_only_preserves_span_factor(tmp_path):
     assert result.calibration.zero_offset == pytest.approx(52_000.0)
     assert result.calibration.calibration_factor == pytest.approx(168.73)
     assert result.calibration.gain == 64
+
+
+def test_bench_calibration_rtz_waits_for_oscillation_to_settle(tmp_path):
+    zero_raw = 50_000
+    loaded_raw = 250_000  # 1000 g -> 200 counts/g
+    # 5 flush + 10 zero + 10 loaded + 10 oscillating RTZ + 10 settled near zero
+    oscillating_rtz = [
+        zero_raw + 4000,
+        zero_raw - 3500,
+        zero_raw + 3000,
+        zero_raw - 2500,
+        zero_raw + 2000,
+        zero_raw - 1500,
+        zero_raw + 1200,
+        zero_raw - 900,
+        zero_raw + 700,
+        zero_raw - 600,
+    ]
+    settled_rtz = [zero_raw + 50] * 10  # +0.25 g
+    readings = [zero_raw] * 5 + [zero_raw] * 10 + [loaded_raw] * 10 + oscillating_rtz + settled_rtz
+    clock = FakeClock()
+    bus = FakeSMBus(readings=readings)
+    chip = NAU7802Chip(bus=bus, clock=clock.monotonic, sleeper=clock.sleep)
+    out = io.StringIO()
+
+    result = run_bench_calibration(
+        chip,
+        data_dir=str(tmp_path / "data"),
+        mass_g=1000.0,
+        gain=64,
+        sample_count=10,
+        settle_stddev_g=1.0,
+        max_settle_s=5.0,
+        prompt_fn=lambda _: "",
+        output=out,
+        clock=clock.monotonic,
+    )
+
+    assert result.return_to_zero_error_g == pytest.approx(0.25, abs=0.05)
+    assert "WARNING:" not in out.getvalue()
+    assert load_calibration_file(str(tmp_path / "data")) == result.calibration
+
+
+def test_bench_calibration_rtz_warns_on_settle_timeout_and_validates_thresholds(tmp_path):
+    zero_raw = 50_000
+    loaded_raw = 250_000  # 1000 g -> 200 counts/g
+    noisy_rtz = [zero_raw + (1500 if i % 2 == 0 else -1500) for i in range(20)]
+    readings = [zero_raw] * 5 + [zero_raw] * 10 + [loaded_raw] * 10 + noisy_rtz
+    clock = FakeClock()
+    bus = FakeSMBus(readings=readings)
+    chip = NAU7802Chip(bus=bus, clock=clock.monotonic, sleeper=clock.sleep)
+    out = io.StringIO()
+
+    result = run_bench_calibration(
+        chip,
+        data_dir=str(tmp_path / "data"),
+        mass_g=1000.0,
+        gain=64,
+        sample_count=10,
+        settle_stddev_g=0.5,
+        max_settle_s=0.0,
+        prompt_fn=lambda _: "",
+        output=out,
+        clock=clock.monotonic,
+    )
+    assert "WARNING: Return-to-zero reading did not settle" in out.getvalue()
+    assert result.return_to_zero_error_g == pytest.approx(0.0, abs=0.1)
+
+    with pytest.raises(ValueError, match="max_return_to_zero_g"):
+        run_bench_calibration(chip, data_dir=str(tmp_path), max_return_to_zero_g=0.0)
+    with pytest.raises(ValueError, match="settle_stddev_g"):
+        run_bench_calibration(chip, data_dir=str(tmp_path), settle_stddev_g=-1.0)
+    with pytest.raises(ValueError, match="max_settle_s"):
+        run_bench_calibration(chip, data_dir=str(tmp_path), max_settle_s=-0.5)
