@@ -4,6 +4,7 @@ Will Richards, Oregon State University, 2024
 Provides the top level of the whole system so individual components can be utilized individually without needing to give them their own thread via the DriverManager
 """
 
+import copy
 import json
 import logging
 import os
@@ -79,7 +80,15 @@ class MainController:
     def __init__(self) -> None:
         self.is_initialized = False
         self.serial_reporter: BalenaTagReporter | None = None
-        calibration = CalibrationLoader("CalibrationDetails.json")
+        fallback_factor: float | None = None
+        try:
+            calibration = CalibrationLoader("CalibrationDetails.json")
+            fallback_factor = calibration.get("NAU7802_CALIBRATION_FACTOR")
+        except (OSError, ValueError, KeyError) as exc:
+            logging.warning(
+                "Legacy CalibrationDetails.json unavailable (%s); relying on NAU7802 calibration store.",
+                exc,
+            )
 
         if not os.path.exists("../data/"):
             os.mkdir("../data/")
@@ -104,7 +113,7 @@ class MainController:
         # Create a manager device passing the NAU7802 in as well as a generic TestDriver that just adds two numbers
         self.manager = DriverManager(
             LEDDriver(self.isBootFromUpdate),
-            NAU7802(calibration.get("NAU7802_CALIBRATION_FACTOR")),
+            NAU7802(fallback_factor),
             BME688(),
             MLX90640(mlxControllerConenction),
             LidSwitch(),
@@ -268,6 +277,12 @@ class MainController:
         deadline = start + budget
 
         while True:
+            healthy_flag = nau_data.get("healthy")
+            if healthy_flag is not None and not bool(healthy_flag.value):
+                logging.warning(
+                    "NAU7802 is unhealthy during settle wait; using latest filtered weight"
+                )
+                break
             now = time.monotonic()
             if now >= min_wait_deadline and bool(settled_flag.value):
                 break
@@ -376,7 +391,7 @@ class MainController:
         weight_delta = current_weight - self.startingWeight
         self._get_nau7802_data()["weight_delta"].value = weight_delta
 
-        payload = self.manager.getJSON()
+        payload = copy.deepcopy(self.manager.getJSON())
         payload["NAU7802"]["data"]["weight"] = current_weight
         payload["NAU7802"]["data"]["weight_delta"] = weight_delta
         self._lastCapturedWeight = current_weight

@@ -1,25 +1,29 @@
 """Unit tests for MainController.collectData() LED handshake and RealSense failure handling."""
 
 import importlib
-from multiprocessing import Pipe, Queue, Value
 import sys
+from multiprocessing import Pipe, Queue, Value
 from types import ModuleType
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
 
 
 def _load_main_controller_module():
-    stubs = {
-        "bme68x": ModuleType("bme68x"),
-        "bme68xConstants": ModuleType("bme68xConstants"),
-        "bsecConstants": ModuleType("bsecConstants"),
+    bme68x_mod: Any = ModuleType("bme68x")
+    bme68x_constants_mod: Any = ModuleType("bme68xConstants")
+    bsec_constants_mod: Any = ModuleType("bsecConstants")
+    bme68x_mod.BME68X = object
+    bme68x_constants_mod.BME68X_ENABLE = 1
+    bme68x_constants_mod.BME68X_PARALLEL_MODE = 2
+    bsec_constants_mod.BSEC_SAMPLE_RATE_LP = 0.33333
+    stubs: dict[str, ModuleType] = {
+        "bme68x": bme68x_mod,
+        "bme68xConstants": bme68x_constants_mod,
+        "bsecConstants": bsec_constants_mod,
         "pyrealsense2": ModuleType("pyrealsense2"),
     }
-    stubs["bme68x"].BME68X = object
-    stubs["bme68xConstants"].BME68X_ENABLE = 1
-    stubs["bme68xConstants"].BME68X_PARALLEL_MODE = 2
-    stubs["bsecConstants"].BSEC_SAMPLE_RATE_LP = 0.33333
 
     previous = {name: sys.modules.get(name) for name in stubs}
     for name, mod in stubs.items():
@@ -50,10 +54,10 @@ class FakeManager:
             },
         }
 
-    def getData(self):
+    def getData(self):  # noqa: N802
         return self._data
 
-    def getJSON(self):
+    def getJSON(self):  # noqa: N802
         return {
             "NAU7802": {
                 "data": {
@@ -63,7 +67,7 @@ class FakeManager:
             },
         }
 
-    def setEvent(self, name: str):
+    def setEvent(self, name: str):  # noqa: N802
         self.events_set.append(name)
         self._active_events.add(name)
         if name == "LEDDriver.CAMERA" and self.auto_ack_camera_ready:
@@ -72,11 +76,11 @@ class FakeManager:
             # Simulate immediate completion so collectData() proceeds to Pipe.recv().
             self._active_events.discard(name)
 
-    def clearEvent(self, name: str):
+    def clearEvent(self, name: str):  # noqa: N802
         self.events_cleared.append(name)
         self._active_events.discard(name)
 
-    def getEvent(self, name: str) -> bool:
+    def getEvent(self, name: str) -> bool:  # noqa: N802
         return name in self._active_events
 
 
@@ -148,8 +152,9 @@ def test_collect_data_proceeds_after_camera_ready_timeout():
     )
     mlx_child.send({"heatmapImage": "../data/heat.jpg"})
 
-    with patch.object(module, "CAMERA_LED_READY_TIMEOUT_SECONDS", 0.0), patch.object(
-        module.time, "sleep"
+    with (
+        patch.object(module, "CAMERA_LED_READY_TIMEOUT_SECONDS", 0.0),
+        patch.object(module.time, "sleep"),
     ):
         ok = controller.collectData()
 
@@ -231,8 +236,10 @@ def test_validate_capture_result_checks_type_error_missing_and_invalid_paths():
     assert module._validate_capture_result({"heatmapImage": "../data/h.jpg"}, required) is None
     assert "unexpected payload" in module._validate_capture_result("bad", required)
     assert module._validate_capture_result({"error": "I2C NACK"}, required) == "I2C NACK"
-    assert "missing keys: heatmapImage" == module._validate_capture_result({}, required)
-    assert "invalid file paths" in module._validate_capture_result({"heatmapImage": "   "}, required)
+    assert module._validate_capture_result({}, required) == "missing keys: heatmapImage"
+    assert "invalid file paths" in module._validate_capture_result(
+        {"heatmapImage": "   "}, required
+    )
     assert "invalid file paths" in module._validate_capture_result({"heatmapImage": None}, required)
 
 
@@ -257,9 +264,7 @@ def test_collect_data_dispatches_pretranscription_before_load_cell_debounce():
 
     def fake_sleep(seconds):
         if seconds == 6:
-            pretranscribe_seen_before_sleep.append(
-                controller.pretranscribeQueue.get(timeout=1.0)
-            )
+            pretranscribe_seen_before_sleep.append(controller.pretranscribeQueue.get(timeout=1.0))
 
     with patch.object(module.time, "sleep", side_effect=fake_sleep):
         ok = controller.collectData()
@@ -364,3 +369,23 @@ def test_collect_data_waits_for_settled_flag_and_uses_single_atomic_snapshot():
     assert payload_json["NAU7802"]["data"]["weight"] == 180.0
     assert payload_json["NAU7802"]["data"]["weight_delta"] == 80.0
     assert controller._lastCapturedWeight == 180.0
+
+    # Mutating the manager's shared JSON dict later must not mutate the queued payload.
+    controller.manager._data["NAU7802"]["data"]["weight"].value = -50.0
+    controller.manager.getJSON()
+    assert payload_json["NAU7802"]["data"]["weight"] == 180.0
+
+
+def test_wait_for_settled_weight_short_circuits_when_load_cell_unhealthy():
+    module = _load_main_controller_module()
+    controller, _, _, _ = _build_controller(module, auto_ack_camera_ready=True)
+    controller.manager._data["NAU7802"]["data"]["settled"] = Value("i", 0)
+    controller.manager._data["NAU7802"]["data"]["healthy"] = Value("i", 0)
+    controller.manager._data["NAU7802"]["data"]["weight"].value = 142.5
+
+    sleeps: list[float] = []
+    with patch.object(module.time, "sleep", side_effect=sleeps.append):
+        weight = controller._waitForSettledWeight()
+
+    assert weight == 142.5
+    assert sleeps == []

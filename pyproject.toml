@@ -69,6 +69,9 @@ ignore = [
     "N802",  # legacy public camelCase methods
     "N806",  # legacy camelCase local variables
 ]
+"src/drivers/sensors/BME688.py" = [
+    "N802",  # legacy camelCase methods exercised by existing tests
+]
 "src/tests/**/*.py" = [
     "PT009",  # existing tests use unittest.TestCase assertions
     "PT027",  # existing tests use self.assertRaises

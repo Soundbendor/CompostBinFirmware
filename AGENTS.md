@@ -28,6 +28,7 @@ Do not run hardware scripts, publish an image, mutate Balena, change production 
 
 - `BME688_DEBUG_MODE` — set to `1` only to reproduce BSEC library diagnostics.
 - `BME688_TEMP_OFFSET` — optional float (°C) subtracted via `BSEC_INPUT_HEATSOURCE` to compensate for Pi 5 enclosure self-heating. Defaults to `0.0` when unset or invalid.
+- `NAU7802_CALIBRATION_FACTOR`, `NAU7802_ZERO_OFFSET`, `NAU7802_GAIN`, `NAU7802_LDO_VOLTS`, `NAU7802_SAMPLE_RATE_SPS` — optional per-device OpenBalena backup calibration values used when `/firmware/data/calibration/nau7802.json` is absent. Both factor and zero offset are required together for env-var recovery; `NAU7802_GAIN` also overrides the legacy fallback gain (`16`).
 - `ASR_MODEL_PATH` — packaged Parakeet-TDT-0.6B-v3 ONNX model directory (`/firmware/models/parakeet-tdt-0.6b-v3`); runtime transcription never downloads. `WHISPER_MODEL_PATH` is retained as a deprecated fallback.
 - `VAD_MODEL_PATH` — packaged Silero VAD ONNX directory (`/firmware/models/silero-vad`) used by `AudioTranscriber` and live capture endpointing.
 - `ASR_CPU_THREADS` — ONNX Runtime intra-op threads for transcription (defaults to `3`; `WHISPER_CPU_THREADS` retained as a deprecated fallback). See [ADR 0003](docs/adr/0003-parakeet-tdt-onnx-asr.md) before changing it.

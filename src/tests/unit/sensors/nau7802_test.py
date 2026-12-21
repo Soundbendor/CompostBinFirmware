@@ -5,8 +5,11 @@ from __future__ import annotations
 import io
 import json
 import pickle
+import threading
+import time
 from collections import deque
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -64,6 +67,7 @@ from helpers.nau7802_calibration import (
     save_calibration,
     update_zero_offset,
 )
+from tests.unit.common.recording_lock import RecordingLock
 from tools.calibrate_load_cell import (
     expected_counts_per_gram,
     format_balena_backup_env,
@@ -182,24 +186,6 @@ class FakeSMBus:
         self.closed = True
 
 
-class RecordingLock:
-    def __init__(self) -> None:
-        self.entries = 0
-        self.exits = 0
-        self.held = False
-
-    def __enter__(self):
-        assert not self.held
-        self.held = True
-        self.entries += 1
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        assert self.held
-        self.held = False
-        self.exits += 1
-
-
 # ---------------------------------------------------------------------------
 # NAU7802Chip register & protocol tests
 # ---------------------------------------------------------------------------
@@ -243,8 +229,8 @@ def test_chip_initialize_writes_datasheet_registers_and_flushes():
     assert bus.regs[REG_PGA_PWR] & (1 << BIT_PGA_PWR_CAP_EN)
     # 5 readings flushed, next reading is 99999
     assert chip.read_raw() == 99999
-    assert lock.entries == lock.exits
-    assert lock.entries > 0
+    assert lock.entered == lock.exited
+    assert lock.entered > 0
     assert not lock.held
 
 
@@ -340,6 +326,45 @@ def test_i2c_bus_lock_pickle_roundtrip(tmp_path):
     assert restored.lock_path == str(lock_path)
     with restored:
         assert lock_path.exists()
+
+
+def test_i2c_bus_lock_serializes_threads_and_releases_on_errors(tmp_path):
+    lock_path = tmp_path / "contention.lock"
+    lock = I2CBusLock(str(lock_path))
+
+    # Exception inside the context releases both thread lock and flock.
+    with pytest.raises(RuntimeError, match="boom"), lock:
+        raise RuntimeError("boom")
+
+    # Interrupted flock (BaseException) releases the thread lock so later acquires succeed.
+    with (
+        patch("helpers.i2c_lock.fcntl.flock", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+        lock,
+    ):
+        pass
+
+    # Two threads contending on the same lock cannot overlap.
+    events: list[str] = []
+    entered_first = threading.Event()
+    entered_second = threading.Event()
+
+    def worker() -> None:
+        with lock:
+            events.append("worker_enter")
+            entered_second.set()
+
+    with lock:
+        events.append("main_enter")
+        entered_first.set()
+        thread = threading.Thread(target=worker)
+        thread.start()
+        assert not entered_second.wait(0.05)
+        time.sleep(0.01)
+        events.append("main_exit")
+
+    thread.join(timeout=1.0)
+    assert events == ["main_enter", "main_exit", "worker_enter"]
 
 
 # ---------------------------------------------------------------------------
@@ -555,6 +580,10 @@ def test_driver_explicit_tare_and_safe_internal_recal(tmp_path):
     assert not driver.getEvent("TARE").is_set()
     assert driver.data["weight"].value == pytest.approx(0.0)
     assert driver.data["settled"].value == 1
+    # Subsequent empty reading must keep settled=1 instead of flipping back to 0.
+    driver.measure()
+    assert driver.data["weight"].value == pytest.approx(0.0)
+    assert driver.data["settled"].value == 1
     persisted = load_calibration_file(str(tmp_path))
     assert persisted is not None
     assert persisted.zero_offset == pytest.approx(60000.0)
@@ -762,6 +791,12 @@ def test_bench_calibration_rtz_warns_on_settle_timeout_and_validates_thresholds(
         run_bench_calibration(chip, data_dir=str(tmp_path), settle_stddev_g=-1.0)
     with pytest.raises(ValueError, match="max_settle_s"):
         run_bench_calibration(chip, data_dir=str(tmp_path), max_settle_s=-0.5)
+    with pytest.raises(ValueError, match="sample_count"):
+        run_bench_calibration(chip, data_dir=str(tmp_path), sample_count=0)
+    with pytest.raises(ValueError, match="verify_mass_g"):
+        run_bench_calibration(chip, data_dir=str(tmp_path), verify_mass_g=0.0)
+    with pytest.raises(ValueError, match="expected_capacity_g and expected_mv_per_v"):
+        run_bench_calibration(chip, data_dir=str(tmp_path), expected_capacity_g=20000.0)
 
 
 def test_driver_recovers_after_initial_init_failure_and_uses_unpaced_loop_time(tmp_path):

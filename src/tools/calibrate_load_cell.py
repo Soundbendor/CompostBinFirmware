@@ -143,18 +143,38 @@ def _append_qc_csv(
 def _validate_calibration_params(
     mass_g: float,
     *,
+    sample_count: int,
     tare_only: bool,
     allow_small_mass: bool,
     max_return_to_zero_g: float,
     settle_stddev_g: float,
     max_settle_s: float,
+    verify_mass_g: float | None,
+    expected_capacity_g: float | None,
+    expected_mv_per_v: float | None,
 ) -> None:
+    if isinstance(sample_count, bool) or sample_count < 1:
+        raise ValueError(f"sample_count must be >= 1, got {sample_count!r}")
     if not math.isfinite(max_return_to_zero_g) or max_return_to_zero_g <= 0:
         raise ValueError(f"max_return_to_zero_g must be positive, got {max_return_to_zero_g!r}")
     if not math.isfinite(settle_stddev_g) or settle_stddev_g <= 0:
         raise ValueError(f"settle_stddev_g must be positive, got {settle_stddev_g!r}")
     if not math.isfinite(max_settle_s) or max_settle_s < 0:
         raise ValueError(f"max_settle_s must be non-negative, got {max_settle_s!r}")
+    if verify_mass_g is not None and (not math.isfinite(verify_mass_g) or verify_mass_g <= 0):
+        raise ValueError(f"verify_mass_g must be positive, got {verify_mass_g!r}")
+    if (expected_capacity_g is None) != (expected_mv_per_v is None):
+        raise ValueError(
+            "expected_capacity_g and expected_mv_per_v must either both be set or both be omitted"
+        )
+    if expected_capacity_g is not None and (
+        not math.isfinite(expected_capacity_g) or expected_capacity_g <= 0
+    ):
+        raise ValueError(f"expected_capacity_g must be positive, got {expected_capacity_g!r}")
+    if expected_mv_per_v is not None and (
+        not math.isfinite(expected_mv_per_v) or expected_mv_per_v <= 0
+    ):
+        raise ValueError(f"expected_mv_per_v must be positive, got {expected_mv_per_v!r}")
 
     if not tare_only:
         if mass_g <= 0 or not math.isfinite(mass_g):
@@ -391,11 +411,15 @@ def run_bench_calibration(
     """Execute the guided 2-point calibration or empty-bin tare workflow."""
     _validate_calibration_params(
         mass_g,
+        sample_count=sample_count,
         tare_only=tare_only,
         allow_small_mass=allow_small_mass,
         max_return_to_zero_g=max_return_to_zero_g,
         settle_stddev_g=settle_stddev_g,
         max_settle_s=max_settle_s,
+        verify_mass_g=verify_mass_g,
+        expected_capacity_g=expected_capacity_g,
+        expected_mv_per_v=expected_mv_per_v,
     )
 
     existing = load_calibration_file(data_dir)
@@ -449,7 +473,8 @@ def run_bench_calibration(
         )
 
     if tare_only:
-        assert existing is not None
+        if existing is None:
+            raise RuntimeError("Missing existing calibration for tare-only completion")
         result = _complete_tare_only(
             existing,
             zero_raw=zero_raw,

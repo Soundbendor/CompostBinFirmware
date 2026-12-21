@@ -1,19 +1,25 @@
 """Unit tests for MLX90640 bad-pixel interpolation, capture retries, and error handling."""
 
+import pickle
+from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
 import numpy as np
-from PIL import Image
 import pytest
+from PIL import Image
 
-from drivers.sensors import MLX90640 as mlx_module
+from drivers.sensors import MLX90640 as mlx_module  # noqa: N811
 from drivers.sensors.MLX90640 import (
     FRAME_HEIGHT,
     FRAME_PIXELS,
     FRAME_WIDTH,
     MLX90640,
+    LockedI2C,
     sanitize_frame,
 )
+from helpers.i2c_lock import DEFAULT_I2C_LOCK_PATH, I2CBusLock
+from tests.unit.common.recording_lock import RecordingLock
 
 
 class FakeMLX:
@@ -21,7 +27,7 @@ class FakeMLX:
         self._behavior = behavior
         self.calls = 0
 
-    def getFrame(self, framebuf):
+    def getFrame(self, framebuf):  # noqa: N802
         self.calls += 1
         return self._behavior(self.calls, framebuf)
 
@@ -211,9 +217,7 @@ def test_measure_retries_value_runtime_and_os_errors_and_recovers(tmp_path):
         OSError("I2C NACK"),
     ],
 )
-def test_measure_exhausted_retries_replies_error_clears_event_and_skips_save(
-    tmp_path, exc
-):
+def test_measure_exhausted_retries_replies_error_clears_event_and_skips_save(tmp_path, exc):
     driver, conn = _build_driver()
     out_path = tmp_path / "should_not_exist.jpg"
     driver._formatFileName = Mock(return_value=str(out_path))
@@ -285,3 +289,118 @@ def test_kill_deinitializes_i2c_and_resets_state():
     assert driver.mlx is None
     assert driver.initialized is False
     assert driver.data["initialized"].value == 0
+
+
+def test_locked_i2c_serializes_each_wire_transfer_and_releases_on_error():
+    lock = RecordingLock()
+    observed: list[tuple[str, int]] = []
+
+    class FakeBusIO:
+        def try_lock(self) -> bool:
+            observed.append(("try_lock", lock.depth))
+            return True
+
+        def unlock(self) -> None:
+            observed.append(("unlock", lock.depth))
+
+        def writeto(self, addr: int, buf: bytes, **_kwargs: Any) -> None:
+            observed.append(("writeto", lock.depth))
+
+        def readfrom_into(self, addr: int, buf: bytearray, **_kwargs: Any) -> None:
+            observed.append(("readfrom_into", lock.depth))
+
+        def writeto_then_readfrom(
+            self, addr: int, out_buf: bytes, in_buf: bytearray, **_kwargs: Any
+        ) -> None:
+            observed.append(("writeto_then_readfrom", lock.depth))
+            if addr == 0xFF:
+                raise OSError("bus error")
+
+        def deinit(self) -> None:
+            observed.append(("deinit", lock.depth))
+
+    locked = LockedI2C(FakeBusIO(), lock)
+    assert locked.try_lock() is True
+    locked.writeto(0x33, b"\x80\x00")
+    locked.readfrom_into(0x33, bytearray(2))
+    locked.writeto_then_readfrom(0x33, b"\x80\x00", bytearray(2))
+    with pytest.raises(OSError, match="bus error"):
+        locked.writeto_then_readfrom(0xFF, b"\x80\x00", bytearray(2))
+    locked.unlock()
+    locked.deinit()
+
+    assert observed == [
+        ("try_lock", 0),
+        ("writeto", 1),
+        ("readfrom_into", 1),
+        ("writeto_then_readfrom", 1),
+        ("writeto_then_readfrom", 1),
+        ("unlock", 0),
+        ("deinit", 0),
+    ]
+    assert lock.depth == 0
+    assert lock.entered == lock.exited == 4
+    assert lock.max_depth == 1
+
+
+def test_mlx90640_uses_per_transfer_locked_i2c_and_releases_lock_between_polls(tmp_path):
+    lock = RecordingLock()
+    events: list[tuple[str, int]] = []
+
+    class FakeBusIO:
+        def writeto_then_readfrom(self, *_args: Any, **_kwargs: Any) -> None:
+            events.append(("wire", lock.depth))
+
+        def deinit(self) -> None:
+            pass
+
+    class SimMLX:
+        def __init__(self, i2c: Any) -> None:
+            assert isinstance(i2c, LockedI2C)
+            self._i2c = i2c
+            self.refresh_rate = None
+
+        def getFrame(self, framebuf: np.ndarray) -> None:  # noqa: N802
+            # Subpage poll 1 -> wait/math (lock must be released) -> subpage read 2
+            self._i2c.writeto_then_readfrom(0x33, b"\x80\x00", bytearray(2))
+            events.append(("between_transfers", lock.depth))
+            self._i2c.writeto_then_readfrom(0x33, b"\x04\x00", bytearray(2))
+            framebuf[:] = np.linspace(20.0, 32.0, FRAME_PIXELS)
+
+    conn = Mock()
+    driver = MLX90640(conn, i2c_lock=lock)
+    driver.testing = True
+    driver.data = driver.createDataDict()
+    out_path = tmp_path / "heatmap_locked.jpg"
+    driver._formatFileName = Mock(return_value=str(out_path))
+
+    with (
+        patch.object(mlx_module.board, "SCL", object(), create=True),
+        patch.object(mlx_module.board, "SDA", object(), create=True),
+        patch.object(mlx_module.busio, "I2C", return_value=FakeBusIO()),
+        patch.object(mlx_module.adafruit_mlx90640, "MLX90640", SimMLX),
+    ):
+        driver.initialize()
+
+    driver.getEvent("CAPTURE").set()
+    driver.measure()
+
+    assert events == [("wire", 1), ("between_transfers", 0), ("wire", 1)]
+    assert lock.depth == 0
+    assert lock.entered == lock.exited == 2
+    conn.send.assert_called_once_with({"heatmapImage": str(out_path)})
+
+
+def test_mlx90640_defaults_to_shared_i2c_lock_and_is_picklable(tmp_path):
+    default_driver = MLX90640(None)
+    assert isinstance(default_driver._i2c_lock, I2CBusLock)
+    assert default_driver._i2c_lock.lock_path == DEFAULT_I2C_LOCK_PATH
+
+    custom_path = str(tmp_path / "mlx_i2c1.lock")
+    custom_driver = MLX90640(None, lock_path=custom_path)
+    custom_driver.events = {}
+    restored = pickle.loads(pickle.dumps(custom_driver))
+    assert isinstance(restored._i2c_lock, I2CBusLock)
+    assert restored._i2c_lock.lock_path == custom_path
+    with restored._i2c_lock:
+        assert Path(custom_path).exists()

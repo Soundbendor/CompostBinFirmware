@@ -20,11 +20,9 @@ import json
 import logging
 import math
 import os
-import tempfile
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -35,6 +33,7 @@ from drivers.sensors.nau7802_chip import (
     validate_ldo_volts,
     validate_sample_rate,
 )
+from helpers.atomic_io import atomic_write_text
 
 CALIBRATION_DIRNAME = "calibration"
 CALIBRATION_FILENAME = "nau7802.json"
@@ -268,38 +267,11 @@ def calibration_file_path(data_dir: str = "../data") -> str:
     return os.path.join(data_dir, CALIBRATION_DIRNAME, CALIBRATION_FILENAME)
 
 
-def _fsync_directory(dir_path: str) -> None:
-    try:
-        dir_fd = os.open(dir_path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
-
-
 def save_calibration(calibration: NAU7802Calibration, *, data_dir: str = "../data") -> str:
     """Persist ``calibration`` atomically to ``<data_dir>/calibration/nau7802.json``."""
     target_path = calibration_file_path(data_dir)
-    cal_dir = os.path.dirname(target_path)
-    os.makedirs(cal_dir, exist_ok=True)
-
-    fd, temp_path = tempfile.mkstemp(prefix=".nau7802.", suffix=".tmp", dir=cal_dir)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(calibration.to_dict(), handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, target_path)
-        _fsync_directory(cal_dir)
-    except Exception:
-        with suppress(OSError):
-            os.unlink(temp_path)
-        raise
+    serialized = json.dumps(calibration.to_dict(), indent=2, sort_keys=True) + "\n"
+    atomic_write_text(target_path, serialized, prefix=".nau7802.")
     return target_path
 
 

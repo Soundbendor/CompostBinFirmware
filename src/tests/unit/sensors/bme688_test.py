@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 from types import ModuleType
+from typing import Any, ClassVar
 from unittest.mock import Mock, patch
 
 import pytest
@@ -25,6 +26,7 @@ from drivers.sensors.bme688_bsec_config import (
     BSEC_CONFIG_BLOB_LENGTH,
 )
 from helpers.i2c_lock import DEFAULT_I2C_LOCK_PATH, I2CBusLock
+from tests.unit.common.recording_lock import RecordingLock
 
 CALIBRATION_SECONDS = 24 * 3600
 
@@ -46,7 +48,7 @@ class FakeBME68X:
     Fake BSEC extension. Imitates bme68x.BME68X.
     """
 
-    instances = []
+    instances: ClassVar[list] = []
 
     def __init__(self, i2c_address, debug_mode):
         self.i2c_address = i2c_address
@@ -85,9 +87,7 @@ class FakeBME68X:
         self.call_order.append("set_bsec_conf")
         self.set_bsec_conf_calls.append(conf)
         if not isinstance(conf, list) or len(conf) != BSEC_CONFIG_BLOB_LENGTH:
-            raise RuntimeError(
-                "Argument must be list of BSEC_MAX_PROPERTY_BLOB_SIZE integers"
-            )
+            raise RuntimeError("Argument must be list of BSEC_MAX_PROPERTY_BLOB_SIZE integers")
         if self.set_bsec_conf_error is not None:
             raise self.set_bsec_conf_error
         if self.set_bsec_conf_result == BSEC_OK:
@@ -126,15 +126,18 @@ def install_native_stubs():
     for it and its constant modules before the driver is imported.
     """
     FakeBME68X.instances = []
-    stubs = {
-        "bme68x": ModuleType("bme68x"),
-        "bme68xConstants": ModuleType("bme68xConstants"),
-        "bsecConstants": ModuleType("bsecConstants"),
+    bme68x_mod: Any = ModuleType("bme68x")
+    bme68x_constants_mod: Any = ModuleType("bme68xConstants")
+    bsec_constants_mod: Any = ModuleType("bsecConstants")
+    bme68x_mod.BME68X = FakeBME68X
+    bme68x_constants_mod.BME68X_ENABLE = 1
+    bme68x_constants_mod.BME68X_PARALLEL_MODE = 1
+    bsec_constants_mod.BSEC_SAMPLE_RATE_LP = 0.5
+    stubs: dict[str, ModuleType] = {
+        "bme68x": bme68x_mod,
+        "bme68xConstants": bme68x_constants_mod,
+        "bsecConstants": bsec_constants_mod,
     }
-    stubs["bme68x"].BME68X = FakeBME68X
-    stubs["bme68xConstants"].BME68X_ENABLE = 1
-    stubs["bme68xConstants"].BME68X_PARALLEL_MODE = 1
-    stubs["bsecConstants"].BSEC_SAMPLE_RATE_LP = 0.5
     patcher = patch.dict(sys.modules, stubs)
     patcher.start()
     return patcher
@@ -142,6 +145,7 @@ def install_native_stubs():
 
 patcher = install_native_stubs()
 from drivers.sensors.BME688 import (  # noqa: E402
+    BME688,
     BSEC_OK,
     BSEC_STATE_BLOB_LENGTH,
     DEFAULT_TEMP_OFFSET_C,
@@ -150,7 +154,6 @@ from drivers.sensors.BME688 import (  # noqa: E402
     POLL_INTERVAL_SECONDS,
     STATE_CHECKPOINT_INTERVAL_SECONDS,
     STATE_CHECKPOINT_RETRY_SECONDS,
-    BME688,
 )
 
 # A synthetic curve of the size the vendored BSEC blob requires.
@@ -162,7 +165,7 @@ class RecordingReporter:
     Stands in for BalenaTagReporter and records every requested state.
     """
 
-    instances = []
+    instances: ClassVar[list] = []
 
     def __init__(self):
         self.states = []
@@ -182,7 +185,7 @@ class RecordingAccuracyReporter:
     Stands in for the IAQ accuracy BalenaTagReporter and records set/clear calls.
     """
 
-    instances = []
+    instances: ClassVar[list] = []
 
     def __init__(self):
         self.states = []
@@ -263,9 +266,7 @@ def accuracy_reporter_fixture():
     Replace the openBalena IAQ accuracy reporter with a recording double.
     """
     RecordingAccuracyReporter.instances = []
-    with patch.object(
-        BME688, "_createAccuracyReporter", lambda self: RecordingAccuracyReporter()
-    ):
+    with patch.object(BME688, "_createAccuracyReporter", lambda self: RecordingAccuracyReporter()):
         yield RecordingAccuracyReporter
 
 
@@ -274,9 +275,7 @@ def data_dir_fixture(tmp_path):
     """
     Redirect the persistent calibration path to a temporary directory.
     """
-    with patch.object(
-        BME688, "_get_state_path", lambda self, name: Path(tmp_path) / name
-    ):
+    with patch.object(BME688, "_get_state_path", lambda self, name: Path(tmp_path) / name):
         yield tmp_path
 
 
@@ -432,9 +431,7 @@ def test_missing_calibration_file_reports_unhealthy(reporter, data_dir):
         "not-a-list",
     ],
 )
-def test_malformed_calibration_file_reports_unhealthy(
-    reporter, data_dir, contents
-):
+def test_malformed_calibration_file_reports_unhealthy(reporter, data_dir, contents):
     write_state(data_dir, contents)
     driver = build_driver()
 
@@ -452,13 +449,11 @@ def test_malformed_calibration_file_reports_unhealthy(
     "state",
     [
         SYNTHETIC_STATE[:-1],
-        SYNTHETIC_STATE + [0],
+        [*SYNTHETIC_STATE, 0],
         [1, 2, 3],
     ],
 )
-def test_incorrectly_sized_calibration_file_reports_unhealthy(
-    reporter, data_dir, state
-):
+def test_incorrectly_sized_calibration_file_reports_unhealthy(reporter, data_dir, state):
     write_state(data_dir, str(state))
     driver = build_driver()
 
@@ -472,7 +467,7 @@ def test_incorrectly_sized_calibration_file_reports_unhealthy(
 
 
 def test_out_of_range_byte_values_are_rejected(reporter, data_dir):
-    write_state(data_dir, str([999] + SYNTHETIC_STATE[1:]))
+    write_state(data_dir, str([999, *SYNTHETIC_STATE[1:]]))
     driver = build_driver()
 
     driver.initialize()
@@ -552,9 +547,7 @@ def test_bsec_config_is_applied_before_state_and_sample_rate(reporter, data_dir)
         {"side_effect": RuntimeError("Could not set BSEC config")},
     ],
 )
-def test_bsec_config_failure_prevents_successful_initialization(
-    reporter, data_dir, patch_kwargs
-):
+def test_bsec_config_failure_prevents_successful_initialization(reporter, data_dir, patch_kwargs):
     write_state(data_dir, str(SYNTHETIC_STATE))
     driver = build_driver()
 
@@ -727,9 +720,7 @@ def test_stop_request_while_idle_is_harmless(reporter, data_dir):
     assert reporter.instances[0].states == [STATE_CALIBRATED]
 
 
-def test_interrupted_calibration_recovers_to_prior_valid_calibration(
-    reporter, data_dir
-):
+def test_interrupted_calibration_recovers_to_prior_valid_calibration(reporter, data_dir):
     write_state(data_dir, str(SYNTHETIC_STATE))
     driver = build_driver()
     driver.initialize()
@@ -789,9 +780,7 @@ def test_transient_read_errors_do_not_abort_calibration(reporter, data_dir):
     assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_CALIBRATED]
 
 
-def test_none_readings_do_not_reset_consecutive_calibration_failure_count(
-    reporter, data_dir
-):
+def test_none_readings_do_not_reset_consecutive_calibration_failure_count(reporter, data_dir):
     driver = build_driver()
     driver.initialize()
     sequence = [OSError("bus error"), None, None] * MAX_CALIBRATION_READ_FAILURES
@@ -835,8 +824,9 @@ def test_an_exiting_worker_does_not_overwrite_a_newer_run(reporter, data_dir):
     driver.is_calibrating = True
     driver.calibration_generation = 7
 
-    with patch.object(driver, "_saveState") as save_state, patch(
-        "drivers.sensors.BME688.time", StepClock(CALIBRATION_SECONDS + 1)
+    with (
+        patch.object(driver, "_saveState") as save_state,
+        patch("drivers.sensors.BME688.time", StepClock(CALIBRATION_SECONDS + 1)),
     ):
         # An older run that exits after a newer run started owns nothing.
         driver._run_calibration_thread(generation=6)
@@ -872,9 +862,7 @@ def test_missing_openbalena_configuration_only_disables_reporting(data_dir, capl
     assert driver.data["initialized"].value == 1
     assert driver.data["calibrated"].value == 0
     warnings = [
-        record
-        for record in caplog.records
-        if "device-tag reporting is disabled" in record.message
+        record for record in caplog.records if "device-tag reporting is disabled" in record.message
     ]
     assert len(warnings) == 1
 
@@ -925,9 +913,7 @@ def test_calibration_updates_shared_sensor_data_without_measure_stealing_samples
     assert driver.data["temperature(c)"].value == 23.45
 
 
-def test_empty_bsec_dict_during_calibration_warmup_does_not_zero_shared_data(
-    reporter, data_dir
-):
+def test_empty_bsec_dict_during_calibration_warmup_does_not_zero_shared_data(reporter, data_dir):
     driver = build_driver()
     driver.initialize()
     driver.data["temperature(c)"].value = 21.5
@@ -1013,16 +999,12 @@ def test_uncalibrated_burnin_publishes_accuracy_then_removes_tag_on_completion(
     assert accuracy_reporter.instances[0].clear_calls == [True]
 
     # Post-calibration measure() no longer publishes accuracy updates.
-    driver.sensor.get_bsec_data = Mock(
-        return_value={**SYNTHETIC_READING, "iaq_accuracy": 2}
-    )
+    driver.sensor.get_bsec_data = Mock(return_value={**SYNTHETIC_READING, "iaq_accuracy": 2})
     driver.measure()
     assert accuracy_reporter.instances[0].states == ["0", "1", "2", "3"]
 
 
-def test_failed_initialization_removes_accuracy_tag(
-    reporter, accuracy_reporter, data_dir
-):
+def test_failed_initialization_removes_accuracy_tag(reporter, accuracy_reporter, data_dir):
     driver = build_driver()
 
     with patch.object(FakeBME68X, "__init__", raise_unavailable):
@@ -1079,9 +1061,7 @@ def test_invalid_temp_offset_env_falls_back_to_zero(raw_value, caplog):
         {"side_effect": RuntimeError("invalid offset")},
     ],
 )
-def test_temp_offset_failure_prevents_init_and_closes_i2c(
-    reporter, data_dir, patch_kwargs
-):
+def test_temp_offset_failure_prevents_init_and_closes_i2c(reporter, data_dir, patch_kwargs):
     driver = build_driver()
 
     with patch.object(FakeBME68X, "set_temp_offset", **patch_kwargs):
@@ -1114,9 +1094,7 @@ def test_save_state_fsyncs_temp_file_and_parent_dir(reporter, data_dir):
     assert (data_dir / "bme688_state.txt").read_text() == str(SYNTHETIC_STATE)
 
 
-def test_periodic_checkpoint_saves_only_after_interval_and_min_accuracy(
-    reporter, data_dir
-):
+def test_periodic_checkpoint_saves_only_after_interval_and_min_accuracy(reporter, data_dir):
     write_state(data_dir, str(SYNTHETIC_STATE))
     updated_state = [(index + 1) % 256 for index in range(BSEC_STATE_BLOB_LENGTH)]
     now = [1000.0]
@@ -1199,9 +1177,7 @@ def test_periodic_checkpoint_backs_off_after_transient_failure(reporter, data_di
         assert driver.sensor.get_bsec_state.call_count == 2
 
 
-def test_kill_checkpoints_calibrated_state_and_closes_i2c(
-    reporter, accuracy_reporter, data_dir
-):
+def test_kill_checkpoints_calibrated_state_and_closes_i2c(reporter, accuracy_reporter, data_dir):
     write_state(data_dir, str(SYNTHETIC_STATE))
     shutdown_state = [(index + 7) % 256 for index in range(BSEC_STATE_BLOB_LENGTH)]
     driver = build_driver()
@@ -1233,27 +1209,6 @@ def test_kill_skips_checkpoint_when_uncalibrated_and_closes_i2c(
     assert not (data_dir / "bme688_state.txt").exists()
     assert sensor.close_i2c_calls == 1
     assert driver.sensor is None
-
-
-class RecordingLock:
-    """In-process context manager recording lock depth and enter/exit counts."""
-
-    def __init__(self):
-        self.entered = 0
-        self.exited = 0
-        self.depth = 0
-        self.max_depth = 0
-
-    def __enter__(self):
-        self.entered += 1
-        self.depth += 1
-        self.max_depth = max(self.max_depth, self.depth)
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        self.depth -= 1
-        self.exited += 1
-        return False
 
 
 class SplitFakeBME68X(FakeBME68X):
@@ -1305,9 +1260,7 @@ def test_bme688_defaults_to_shared_i2c_lock_and_is_picklable(tmp_path):
         assert Path(custom_path).exists()
 
 
-def test_initialize_and_monolithic_measure_hold_i2c_lock_only_for_i2c_calls(
-    reporter, data_dir
-):
+def test_initialize_and_monolithic_measure_hold_i2c_lock_only_for_i2c_calls(reporter, data_dir):
     write_state(data_dir, str(SYNTHETIC_STATE))
     lock = RecordingLock()
     observed: list[tuple[str, int]] = []
@@ -1429,9 +1382,7 @@ def test_split_bsec_measurement_skips_sleep_and_finish_when_not_due(reporter, da
     assert lock.entered == lock.exited == 2
 
 
-def test_split_bsec_measurement_releases_lock_on_trigger_and_finish_errors(
-    reporter, data_dir
-):
+def test_split_bsec_measurement_releases_lock_on_trigger_and_finish_errors(reporter, data_dir):
     lock = RecordingLock()
     slept: list[float] = []
     driver = build_driver(i2c_lock=lock, sleeper=slept.append)
@@ -1454,9 +1405,7 @@ def test_split_bsec_measurement_releases_lock_on_trigger_and_finish_errors(
     assert lock.entered == lock.exited
 
 
-def test_split_calibration_cancels_during_heater_dwell_without_holding_i2c_lock(
-    reporter, data_dir
-):
+def test_split_calibration_cancels_during_heater_dwell_without_holding_i2c_lock(reporter, data_dir):
     lock = RecordingLock()
     triggered = threading.Event()
 
@@ -1493,6 +1442,72 @@ def test_split_calibration_cancels_during_heater_dwell_without_holding_i2c_lock(
         STATE_CALIBRATING,
         STATE_UNHEALTHY,
     ]
+
+
+def test_split_bsec_measurement_skips_sleep_when_delay_is_zero(reporter, data_dir):
+    lock = RecordingLock()
+    slept: list[float] = []
+    driver = build_driver(i2c_lock=lock, sleeper=slept.append)
+
+    with patch("drivers.sensors.BME688.BME68X", SplitFakeBME68X):
+        driver.initialize()
+
+    driver.sensor.delay_us = 0
+    driver.measure()
+
+    assert slept == []
+    assert driver.sensor.trigger_calls == 1
+    assert driver.sensor.finish_calls == 1
+    assert driver.data["temperature(c)"].value == 19.61
+    assert lock.depth == 0
+    assert lock.entered == lock.exited == 3
+
+
+def test_split_bsec_measurement_skips_finish_if_sensor_closed_during_dwell(reporter, data_dir):
+    lock = RecordingLock()
+    driver = None
+
+    def close_during_dwell(_duration_s: float) -> None:
+        assert driver is not None
+        driver._closeSensor()
+
+    driver = build_driver(i2c_lock=lock, sleeper=close_during_dwell)
+    with patch("drivers.sensors.BME688.BME68X", SplitFakeBME68X):
+        driver.initialize()
+
+    sensor = driver.sensor
+    driver.measure()
+
+    assert sensor.trigger_calls == 1
+    assert sensor.finish_calls == 0
+    assert sensor.close_i2c_calls == 1
+    assert driver.sensor is None
+    assert lock.depth == 0
+
+
+def test_close_sensor_acquires_sensor_lock_before_closing_i2c(reporter, data_dir):
+    driver = build_driver()
+    driver.initialize()
+    sensor = driver.sensor
+    events: list[str] = []
+    closed_event = threading.Event()
+
+    def recording_close() -> int:
+        events.append("close_i2c")
+        closed_event.set()
+        return 0
+
+    sensor.close_i2c = recording_close
+    assert driver.sensor_lock is not None
+    with driver.sensor_lock:
+        closer = threading.Thread(target=driver._closeSensor)
+        closer.start()
+        assert not closed_event.wait(0.05)
+        events.append("released_sensor_lock")
+
+    closer.join(timeout=1.0)
+    assert events == ["released_sensor_lock", "close_i2c"]
+    assert driver.sensor is None
 
 
 if __name__ == "__main__":

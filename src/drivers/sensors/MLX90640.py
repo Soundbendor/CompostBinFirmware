@@ -4,11 +4,13 @@ Will Richards, Oregon State University, 2023
 Abstraction layer for the MLX90640
 """
 
-from contextlib import AbstractContextManager
+from __future__ import annotations
+
 import logging
 import math
-from multiprocessing import Event
 import os
+from contextlib import AbstractContextManager, suppress
+from multiprocessing import Event
 from time import gmtime, sleep, strftime, time
 from typing import Any
 
@@ -47,9 +49,7 @@ def sanitize_frame(
     """
     raw = np.asarray(frame, dtype=np.float64)
     if raw.size != FRAME_PIXELS:
-        raise ValueError(
-            f"Expected MLX90640 frame with {FRAME_PIXELS} pixels, got {raw.size}"
-        )
+        raise ValueError(f"Expected MLX90640 frame with {FRAME_PIXELS} pixels, got {raw.size}")
 
     grid = raw.reshape((FRAME_HEIGHT, FRAME_WIDTH)).copy()
     valid = np.isfinite(grid) & (grid >= min_valid_temp) & (grid <= max_valid_temp)
@@ -75,6 +75,40 @@ def sanitize_frame(
     return grid.reshape(-1), invalid_count
 
 
+class LockedI2C:
+    """Thin ``busio.I2C`` adapter that serializes each wire transfer under ``lock``.
+
+    Acquiring the shared bus lock per transfer rather than across
+    ``adafruit_mlx90640.MLX90640.getFrame()`` avoids holding ``/dev/i2c-1``
+    across 500 ms subpage waits and pure-Python temperature math.
+    """
+
+    def __init__(self, i2c: Any, lock: AbstractContextManager[Any]) -> None:
+        self._i2c = i2c
+        self._lock = lock
+
+    def try_lock(self) -> bool:
+        return bool(self._i2c.try_lock())
+
+    def unlock(self) -> None:
+        self._i2c.unlock()
+
+    def writeto(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._i2c.writeto(*args, **kwargs)
+
+    def readfrom_into(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._i2c.readfrom_into(*args, **kwargs)
+
+    def writeto_then_readfrom(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._i2c.writeto_then_readfrom(*args, **kwargs)
+
+    def deinit(self) -> None:
+        self._i2c.deinit()
+
+
 class MLX90640(DriverBase):
     """
     Construct a new instance of the camera
@@ -82,15 +116,15 @@ class MLX90640(DriverBase):
 
     def __init__(
         self,
-        controllerPipe,
+        controller_pipe: Any,
         *,
         i2c_lock: AbstractContextManager[Any] | None = None,
         lock_path: str = DEFAULT_I2C_LOCK_PATH,
-    ):
+    ) -> None:
         super().__init__("MLX90640")
         self.loopTime = 0.05
-        self.controllerConnection = controllerPipe
-        self._i2c_lock = (
+        self.controllerConnection = controller_pipe
+        self._i2c_lock: AbstractContextManager[Any] = (
             i2c_lock if i2c_lock is not None else I2CBusLock(lock_path)
         )
         self.MIN_TEMP = 10.0
@@ -99,8 +133,8 @@ class MLX90640(DriverBase):
         # Constant factor by which we scale the thermal image
         # In this case, take (32, 24) and scale to (800, 600)
         self.INTERPOLATE_FACTOR = 25
-        self.mlx = None
-        self.i2c = None
+        self.mlx: Any = None
+        self.i2c: Any = None
         self.colormap = self._generate_cmap()
         self.events = {"CAPTURE": Event()}
 
@@ -113,20 +147,18 @@ class MLX90640(DriverBase):
     Initialize a new instance of our thermal camera
     """
 
-    def initialize(self):
+    def initialize(self) -> None:
         i2c = None
         try:
-            with self._i2c_lock:
-                i2c = busio.I2C(board.SCL, board.SDA, frequency=I2C_FREQUENCY)
-                mlx = adafruit_mlx90640.MLX90640(i2c)
-                mlx.refresh_rate = adafruit_mlx90640.RefreshRate.REFRESH_2_HZ
+            i2c = busio.I2C(board.SCL, board.SDA, frequency=I2C_FREQUENCY)
+            locked_i2c: Any = LockedI2C(i2c, self._i2c_lock)
+            mlx = adafruit_mlx90640.MLX90640(locked_i2c)
+            mlx.refresh_rate = adafruit_mlx90640.RefreshRate.REFRESH_2_HZ
         except (ValueError, RuntimeError, OSError) as exc:
             logging.error("Failed to initialize MLX90640: %s", exc)
             if i2c is not None:
-                try:
+                with suppress(OSError, RuntimeError, ValueError):
                     i2c.deinit()
-                except Exception:
-                    pass
             self.i2c = None
             self.mlx = None
             self._set_initialized(False)
@@ -138,13 +170,16 @@ class MLX90640(DriverBase):
         self._set_initialized(True)
 
     def _capture_sanitized_frame(self) -> np.ndarray:
+        mlx = self.mlx
+        if mlx is None:
+            raise RuntimeError("MLX90640 sensor is not initialized")
+
         last_error: Exception | None = None
 
         for attempt in range(1, MAX_CAPTURE_ATTEMPTS + 1):
             frame = np.full(FRAME_PIXELS, np.nan, dtype=np.float64)
             try:
-                with self._i2c_lock:
-                    self.mlx.getFrame(frame)
+                mlx.getFrame(frame)
                 cleaned, invalid_count = sanitize_frame(frame)
                 if invalid_count > MAX_INTERPOLATED_PIXELS:
                     raise RuntimeError(
@@ -152,9 +187,7 @@ class MLX90640(DriverBase):
                         f"({invalid_count}/{FRAME_PIXELS})"
                     )
                 if invalid_count > 0:
-                    logging.debug(
-                        "Interpolated %d invalid MLX90640 pixel(s)", invalid_count
-                    )
+                    logging.debug("Interpolated %d invalid MLX90640 pixel(s)", invalid_count)
                 return cleaned
             except (ValueError, RuntimeError, OSError) as exc:
                 last_error = exc
@@ -168,8 +201,7 @@ class MLX90640(DriverBase):
                     sleep(RETRY_BACKOFF_S * attempt)
 
         raise RuntimeError(
-            f"MLX90640 capture failed after {MAX_CAPTURE_ATTEMPTS} attempts: "
-            f"{last_error}"
+            f"MLX90640 capture failed after {MAX_CAPTURE_ATTEMPTS} attempts: {last_error}"
         )
 
     def _capture_and_save(self) -> dict[str, str]:
@@ -178,12 +210,10 @@ class MLX90640(DriverBase):
         fname = self._formatFileName("heatmap.jpg")
         try:
             img.save(fname, format="JPEG")
-        except Exception:
-            try:
+        except BaseException:
+            with suppress(OSError):
                 if os.path.exists(fname):
                     os.remove(fname)
-            except OSError:
-                pass
             raise
         return {"heatmapImage": fname}
 
@@ -241,7 +271,7 @@ class MLX90640(DriverBase):
         img.putdata(colors)
         img = img.resize(
             (FRAME_WIDTH * self.INTERPOLATE_FACTOR, FRAME_HEIGHT * self.INTERPOLATE_FACTOR),
-            Image.BICUBIC,
+            Image.Resampling.BICUBIC,
         )
         return img
 
@@ -294,16 +324,13 @@ class MLX90640(DriverBase):
         def gradient(x, width, cmap, spread=1):
             width = float(width)
             r = sum(
-                self.gaussian(x, p[1][0], p[0] * width, width / (spread * len(cmap)))
-                for p in cmap
+                self.gaussian(x, p[1][0], p[0] * width, width / (spread * len(cmap))) for p in cmap
             )
             g = sum(
-                self.gaussian(x, p[1][1], p[0] * width, width / (spread * len(cmap)))
-                for p in cmap
+                self.gaussian(x, p[1][1], p[0] * width, width / (spread * len(cmap))) for p in cmap
             )
             b = sum(
-                self.gaussian(x, p[1][2], p[0] * width, width / (spread * len(cmap)))
-                for p in cmap
+                self.gaussian(x, p[1][2], p[0] * width, width / (spread * len(cmap))) for p in cmap
             )
             r = int(self.constrain(r * 255, 0, 255))
             g = int(self.constrain(g * 255, 0, 255))
@@ -319,11 +346,10 @@ class MLX90640(DriverBase):
     Generate timestamped file name for thermal image
     """
 
-    def _formatFileName(self, fileName: str):
-        currentTime = time()
-        fileNameSplit = fileName.split(".")
-        outputFile = strftime(
-            f"../data/{fileNameSplit[0]}_%Y-%m-%d--%H-%M-%S.{fileNameSplit[1]}",
-            gmtime(currentTime),
+    def _formatFileName(self, file_name: str) -> str:  # noqa: N802
+        current_time = time()
+        file_name_split = file_name.split(".")
+        return strftime(
+            f"../data/{file_name_split[0]}_%Y-%m-%d--%H-%M-%S.{file_name_split[1]}",
+            gmtime(current_time),
         )
-        return outputFile

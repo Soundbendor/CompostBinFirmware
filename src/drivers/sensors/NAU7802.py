@@ -132,7 +132,6 @@ class NAU7802(DriverBase):
         self._last_reconnect_at: float | None = None
 
         self.events = {
-            "WEIGHT_CHANGE": Event(),
             "CALIBRATE": Event(),
             "TARE": Event(),
             "RECALIBRATE_INTERNAL": Event(),
@@ -168,7 +167,8 @@ class NAU7802(DriverBase):
         )
 
     def _publish_filter_state(self) -> float:
-        assert self.calibration is not None
+        if self.calibration is None:
+            raise RuntimeError("NAU7802 calibration is not loaded")
         avg_raw = self._filter.trimmed_mean()
         weight_g = self.calibration.raw_to_grams(avg_raw)
         stddev_g = abs(self._filter.recent_stddev() / self.calibration.calibration_factor)
@@ -333,6 +333,9 @@ class NAU7802(DriverBase):
             return False
 
         self._filter.clear()
+        seeded_raw = round(zero_raw)
+        for _ in range(self._filter.min_settle_samples):
+            self._filter.add(seeded_raw)
         self._set_shared("weight", 0.0)
         self._set_shared("raw_adc", zero_raw)
         self._set_shared("weight_stddev", 0.0)

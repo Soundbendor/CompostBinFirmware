@@ -2,7 +2,7 @@
 Cross-process and thread-safe advisory lock for shared Linux I2C buses.
 
 Today the firmware uses ``I2CBusLock`` to serialize ``/dev/i2c-1`` access
-across ``NAU7802``, ``MLX90640``, and ``calibrate_load_cell.py``. Wrapping
+across ``BME688``, ``NAU7802``, ``MLX90640``, and ``calibrate_load_cell.py``. Wrapping
 individual bus transactions prevents interleaved register reads/writes across
 processes while also remaining thread-safe within a single process.
 """

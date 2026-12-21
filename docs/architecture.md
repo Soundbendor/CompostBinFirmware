@@ -79,7 +79,9 @@ Reporting runs on its own worker thread inside `BalenaTagReporter`, is created d
 - `/firmware/data` is the Balena persistent volume; source-relative code refers to it as `../data`.
 - `FASTAPI_KEY`, `ENDPOINT`, and `PORT` configure API access.
 - `BALENA_API_URL`, `BALENA_API_KEY`, and `BALENA_DEVICE_UUID` configure calibration tag reporting. All three must be present; otherwise reporting is disabled with one warning. `BALENA_API_KEY` is a secret and must be injected from the fleet, never committed. `BALENA_API_URL` accepts either a full API address or a bare host.
-- `CalibrationDetails.json` supplies the NAU7802 calibration factor.
+- `CalibrationDetails.json` supplies the legacy fallback NAU7802 calibration factor when neither `/firmware/data/calibration/nau7802.json` nor `NAU7802_*` environment variables are present.
+- `/firmware/data/calibration/nau7802.json` stores per-device NAU7802 calibration (`calibration_factor`, `zero_offset`, `gain`, `ldo_volts`, `sample_rate_sps`), written atomically via `helpers.atomic_io.atomic_write_text` and protected from `DebugService` cache clearing.
+- `/tmp/i2c1.lock` (`helpers.i2c_lock.I2CBusLock`) serializes cross-process `/dev/i2c-1` wire transfers across `BME688` (unlocked across the 140–320 ms forced-mode heater dwell via split `trigger_bsec_measurement`/`finish_bsec_measurement`), `NAU7802`, `MLX90640` (per-transfer `LockedI2C`), and `src/tools/calibrate_load_cell.py`.
 - `/firmware/data/bme688_state.txt` stores BME688/BSEC calibration state (protected from `DebugService` cache clearing). Calibration completions, 6-hour periodic checkpoints (once calibrated and `iaq_accuracy >= 2`), and clean-shutdown checkpoints are flushed with `fsync` to a temporary file in the same directory and moved into place atomically, so a failed write leaves the previous valid curve readable.
 - `BME688_TEMP_OFFSET` optionally configures an enclosure self-heating offset (°C, default `0.0`) passed to BSEC via `set_temp_offset()`.
 - `/firmware/data/config.json` stores the muted preference.
