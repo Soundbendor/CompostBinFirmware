@@ -25,6 +25,8 @@ _T = TypeVar("_T")
 DEVICE_ADDRESS = 0x2A
 EXPECTED_REVISION_CODE = 0x0F
 MIN_SAMPLE_TIMEOUT_S = 1.5
+DEFAULT_LDO_SETTLE_S = 0.5
+DEFAULT_INIT_FLUSH_SAMPLES = 10
 
 # Register map (Nuvoton NAU7802 Datasheet §10)
 REG_PU_CTRL = 0x00
@@ -400,7 +402,7 @@ class NAU7802Chip:
         self,
         *,
         timeout_s: float = 1.0,
-        flush_samples: int = 5,
+        flush_samples: int = DEFAULT_INIT_FLUSH_SAMPLES,
         sample_timeout_s: float | None = None,
     ) -> None:
         """Run safe internal PGA offset calibration (ignores external load) and flush."""
@@ -415,8 +417,8 @@ class NAU7802Chip:
         ldo_volts: float = 3.0,
         sample_rate_sps: int = 10,
         channel: int = 1,
-        flush_samples: int = 5,
-        ldo_settle_s: float = 0.05,
+        flush_samples: int = DEFAULT_INIT_FLUSH_SAMPLES,
+        ldo_settle_s: float = DEFAULT_LDO_SETTLE_S,
     ) -> int:
         """Execute full datasheet §9.1/§9.14 power-on sequence.
 

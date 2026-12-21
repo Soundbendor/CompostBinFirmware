@@ -34,7 +34,7 @@ _PLACEHOLDER_SERIALS = frozenset({"", "0000000000000000", "ERROR000000000"})
 CAMERA_LED_READY_TIMEOUT_SECONDS = 1.0
 CAMERA_LED_READY_POLL_SECONDS = 0.02
 LOAD_CELL_SETTLE_TIMEOUT_SECONDS = 8.0
-LOAD_CELL_MIN_SETTLE_WAIT_SECONDS = 1.5
+LOAD_CELL_MIN_SETTLE_WAIT_SECONDS = 2.0
 LOAD_CELL_SETTLE_POLL_SECONDS = 0.1
 LOAD_CELL_LEGACY_DEBOUNCE_SECONDS = 6
 REQUIRED_REALSENSE_KEYS = frozenset({"topologyMap", "depthImage", "colorImage"})
@@ -281,7 +281,15 @@ class MainController:
                 break
             time.sleep(LOAD_CELL_SETTLE_POLL_SECONDS)
 
-        return float(nau_data["weight"].value)
+        weight_g = float(nau_data["weight"].value)
+        stddev_val = nau_data.get("weight_stddev")
+        logging.info(
+            "NAU7802 settled snapshot: weight=%.2f g (stddev=%s g, settled=%d)",
+            weight_g,
+            f"{stddev_val.value:.2f}" if stddev_val is not None else "unknown",
+            int(bool(settled_flag.value)),
+        )
+        return weight_g
 
     def _cleanupPartialCaptureFiles(self, *result_dicts) -> None:
         for result in result_dicts:

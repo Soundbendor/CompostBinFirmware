@@ -13,6 +13,9 @@ import pytest
 import tools.calibrate_load_cell as calibrate_load_cell
 from drivers.sensors.NAU7802 import (
     ACTIVE_LOOP_TIME_S,
+    DEFAULT_MIN_SETTLE_SAMPLES,
+    DEFAULT_SETTLE_STDDEV_G,
+    DEFAULT_WINDOW_SIZE,
     IDLE_LOOP_TIME_S,
     NAU7802,
     ScaleFilter,
@@ -28,6 +31,8 @@ from drivers.sensors.nau7802_chip import (
     BIT_PU_CTRL_PUD,
     BIT_PU_CTRL_PUR,
     BIT_PU_CTRL_RR,
+    DEFAULT_INIT_FLUSH_SAMPLES,
+    DEFAULT_LDO_SETTLE_S,
     DEVICE_ADDRESS,
     EXPECTED_REVISION_CODE,
     MIN_SAMPLE_TIMEOUT_S,
@@ -55,6 +60,7 @@ from helpers.nau7802_calibration import (
     calibration_file_path,
     load_calibration_file,
     resolve_calibration,
+    sample_settled_window,
     save_calibration,
     update_zero_offset,
 )
@@ -567,12 +573,16 @@ def test_bench_calibration_two_point_workflow_and_qc_csv(tmp_path):
     loaded_raw = round(zero_raw + expected * 2000.0)
     verify_raw = round(zero_raw + expected * 1000.0)
 
-    # 5 flush + 10 zero + 10 loaded + 10 rtz + 10 verify
+    # 10 init flush + (5 flush + 10 zero) + (5 flush + 10 loaded) + (5 flush + 10 rtz) + (5 flush + 10 verify)
     readings = (
-        [zero_raw] * 5
+        [zero_raw] * 10
+        + [zero_raw] * 5
         + [zero_raw] * 10
+        + [loaded_raw] * 5
         + [loaded_raw] * 10
+        + [zero_raw + 50] * 5
         + [zero_raw + 50] * 10  # ~0.47 g return-to-zero error (< 3 g limit)
+        + [verify_raw] * 5
         + [verify_raw] * 10
     )
     clock = FakeClock()
@@ -618,7 +628,7 @@ def test_bench_calibration_rejects_small_mass_reversed_wiring_and_rtz_drift(tmp_
         run_bench_calibration(chip, data_dir=str(tmp_path), mass_g=100.0, prompt_fn=lambda _: "")
 
     # Reversed wiring (loaded < zero) rejected
-    bus_rev = FakeSMBus(readings=[50_000] * 5 + [50_000] * 10 + [10_000] * 10)
+    bus_rev = FakeSMBus(readings=[50_000] * 10 + [50_000] * 15 + [10_000] * 15)
     chip_rev = NAU7802Chip(bus=bus_rev, clock=clock.monotonic, sleeper=clock.sleep)
     with pytest.raises(ValueError, match="Non-positive span delta"):
         run_bench_calibration(
@@ -631,7 +641,7 @@ def test_bench_calibration_rejects_small_mass_reversed_wiring_and_rtz_drift(tmp_
         )
 
     # Excessive return-to-zero drift (> 3g) rejected before saving
-    bus_drift = FakeSMBus(readings=[50_000] * 5 + [50_000] * 10 + [250_000] * 10 + [51_000] * 10)
+    bus_drift = FakeSMBus(readings=[50_000] * 10 + [50_000] * 15 + [250_000] * 15 + [51_000] * 15)
     chip_drift = NAU7802Chip(bus=bus_drift, clock=clock.monotonic, sleeper=clock.sleep)
     with pytest.raises(ValueError, match="Return-to-zero error"):
         run_bench_calibration(
@@ -676,7 +686,7 @@ def test_bench_calibration_tare_only_preserves_span_factor(tmp_path):
 def test_bench_calibration_rtz_waits_for_oscillation_to_settle(tmp_path):
     zero_raw = 50_000
     loaded_raw = 250_000  # 1000 g -> 200 counts/g
-    # 5 flush + 10 zero + 10 loaded + 10 oscillating RTZ + 10 settled near zero
+    # 10 init flush + 5/10 zero + 5/10 loaded + 5 flush + 10 oscillating RTZ + 10 settled near zero
     oscillating_rtz = [
         zero_raw + 4000,
         zero_raw - 3500,
@@ -690,7 +700,14 @@ def test_bench_calibration_rtz_waits_for_oscillation_to_settle(tmp_path):
         zero_raw - 600,
     ]
     settled_rtz = [zero_raw + 50] * 10  # +0.25 g
-    readings = [zero_raw] * 5 + [zero_raw] * 10 + [loaded_raw] * 10 + oscillating_rtz + settled_rtz
+    readings = (
+        [zero_raw] * 10
+        + [zero_raw] * 15
+        + [loaded_raw] * 15
+        + [loaded_raw] * 5
+        + oscillating_rtz
+        + settled_rtz
+    )
     clock = FakeClock()
     bus = FakeSMBus(readings=readings)
     chip = NAU7802Chip(bus=bus, clock=clock.monotonic, sleeper=clock.sleep)
@@ -718,7 +735,7 @@ def test_bench_calibration_rtz_warns_on_settle_timeout_and_validates_thresholds(
     zero_raw = 50_000
     loaded_raw = 250_000  # 1000 g -> 200 counts/g
     noisy_rtz = [zero_raw + (1500 if i % 2 == 0 else -1500) for i in range(20)]
-    readings = [zero_raw] * 5 + [zero_raw] * 10 + [loaded_raw] * 10 + noisy_rtz
+    readings = [zero_raw] * 10 + [zero_raw] * 15 + [loaded_raw] * 15 + [loaded_raw] * 5 + noisy_rtz
     clock = FakeClock()
     bus = FakeSMBus(readings=readings)
     chip = NAU7802Chip(bus=bus, clock=clock.monotonic, sleeper=clock.sleep)
@@ -840,3 +857,73 @@ def test_chip_wait_and_read_default_timeout_covers_mlx_lock_hold():
     with pytest.raises(NAU7802TimeoutError, match=f"{MIN_SAMPLE_TIMEOUT_S:.3f}s"):
         chip.wait_and_read()
     assert (clock.now - start) >= MIN_SAMPLE_TIMEOUT_S
+
+
+def test_chip_initialize_uses_longer_ldo_settle_and_init_flush():
+    clock = FakeClock()
+    bus = FakeSMBus(readings=[*range(10), 77777])
+    chip = NAU7802Chip(bus=bus, clock=clock.monotonic, sleeper=clock.sleep)
+
+    chip.initialize(gain=64, ldo_volts=3.0, sample_rate_sps=10)
+
+    assert DEFAULT_LDO_SETTLE_S == 0.5
+    assert DEFAULT_INIT_FLUSH_SAMPLES == 10
+    assert DEFAULT_LDO_SETTLE_S in clock.sleeps
+    assert chip.read_raw() == 77777
+
+
+def test_sample_settled_window_flushes_stale_readings_first():
+    clock = FakeClock()
+    # 5 spiked pre-prompt / sinc3 transient readings discarded, then 10 clean samples
+    bus = FakeSMBus(readings=[999_999, -999_999, 888_888, -888_888, 777_777] + [50_000] * 10)
+    chip = NAU7802Chip(bus=bus, clock=clock.monotonic, sleeper=clock.sleep)
+
+    mean, stddev, settled = sample_settled_window(chip, 10, clock=clock.monotonic)
+
+    assert mean == pytest.approx(50_000.0)
+    assert stddev == pytest.approx(0.0)
+    assert settled is True
+
+
+def test_bench_calibration_waits_for_zero_and_span_to_settle(tmp_path):
+    zero_raw = 50_000
+    loaded_raw = 250_000
+    osc_zero = [zero_raw + (200 if i % 2 == 0 else -200) for i in range(10)]
+    osc_span = [loaded_raw + (200 if i % 2 == 0 else -200) for i in range(10)]
+    readings = (
+        [zero_raw] * 10  # init flush
+        + [zero_raw] * 5  # step 1 flush
+        + osc_zero
+        + [zero_raw] * 10  # settled zero
+        + [loaded_raw] * 5  # step 2 flush
+        + osc_span
+        + [loaded_raw] * 10  # settled span
+        + [zero_raw] * 15  # step 3 flush + rtz
+    )
+    clock = FakeClock()
+    bus = FakeSMBus(readings=readings)
+    chip = NAU7802Chip(bus=bus, clock=clock.monotonic, sleeper=clock.sleep)
+    out = io.StringIO()
+
+    result = run_bench_calibration(
+        chip,
+        data_dir=str(tmp_path / "data"),
+        mass_g=1000.0,
+        gain=64,
+        sample_count=10,
+        settle_stddev_g=1.0,
+        max_settle_s=5.0,
+        prompt_fn=lambda _: "",
+        output=out,
+        clock=clock.monotonic,
+    )
+
+    assert result.calibration.zero_offset == pytest.approx(zero_raw)
+    assert result.calibration.calibration_factor == pytest.approx(200.0)
+    assert "WARNING:" not in out.getvalue()
+
+
+def test_driver_defaults_require_full_settled_window():
+    assert DEFAULT_WINDOW_SIZE == 20
+    assert DEFAULT_MIN_SETTLE_SAMPLES == DEFAULT_WINDOW_SIZE
+    assert DEFAULT_SETTLE_STDDEV_G == 1.0

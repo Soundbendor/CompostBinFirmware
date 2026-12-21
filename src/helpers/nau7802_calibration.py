@@ -46,8 +46,9 @@ DEFAULT_LDO_VOLTS = 3.0
 DEFAULT_SAMPLE_RATE_SPS = 10
 
 DEFAULT_WINDOW_SIZE = 20
-DEFAULT_MIN_SETTLE_SAMPLES = 10
+DEFAULT_MIN_SETTLE_SAMPLES = 20
 DEFAULT_TRIM_FRACTION = 0.2
+DEFAULT_STAGE_FLUSH_SAMPLES = 5
 
 ENV_CALIBRATION_FACTOR = "NAU7802_CALIBRATION_FACTOR"
 ENV_ZERO_OFFSET = "NAU7802_ZERO_OFFSET"
@@ -117,13 +118,16 @@ def sample_settled_window(
     sample_count: int,
     *,
     trim_fraction: float = DEFAULT_TRIM_FRACTION,
+    flush_samples: int = DEFAULT_STAGE_FLUSH_SAMPLES,
     settle_stddev_counts: float | None = None,
     max_settle_s: float = 0.0,
     timeout_s: float | None = None,
     poll_interval_s: float | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[float, float, bool]:
-    """Read ``sample_count`` samples and optionally wait for oscillation to settle."""
+    """Flush stale readings, read ``sample_count`` samples, and wait to settle."""
+    if flush_samples > 0:
+        chip.flush_readings(count=flush_samples, timeout_per_sample_s=timeout_s)
     collector = ScaleFilter(
         window_size=sample_count,
         min_settle_samples=sample_count,

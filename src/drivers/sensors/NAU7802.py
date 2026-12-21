@@ -45,7 +45,7 @@ from helpers.nau7802_calibration import (
 
 ACTIVE_LOOP_TIME_S = 0.005
 IDLE_LOOP_TIME_S = 0.05
-DEFAULT_SETTLE_STDDEV_G = 2.0
+DEFAULT_SETTLE_STDDEV_G = 1.0
 DEFAULT_MAX_CONSECUTIVE_ERRORS = 5
 DEFAULT_RECONNECT_BACKOFF_S = 5.0
 DEFAULT_SEED_SAMPLES = 5
@@ -353,7 +353,7 @@ class NAU7802(DriverBase):
             logging.error("Cannot run internal AFE calibration: NAU7802 not initialized")
             return False
         try:
-            self.chip.calibrate_internal(timeout_s=1.0, flush_samples=5)
+            self.chip.calibrate_internal(timeout_s=1.0)
             self._seed_initial_window()
         except NAU7802Error as exc:
             logging.error("NAU7802 internal AFE recalibration failed: %s", exc)

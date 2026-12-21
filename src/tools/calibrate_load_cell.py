@@ -188,6 +188,11 @@ def _complete_tare_only(
     )
 
 
+def _pre_span_settle_stddev_counts(gain: int, settle_stddev_g: float) -> float:
+    """Return a gain-scaled raw-count settling threshold before span is known."""
+    return min(100.0, 40.0 * settle_stddev_g) * (gain / 64.0)
+
+
 def _complete_two_point(
     chip: NAU7802Chip,
     *,
@@ -203,6 +208,7 @@ def _complete_two_point(
     verify_return_to_zero: bool,
     max_return_to_zero_g: float,
     settle_stddev_g: float,
+    raw_settle_counts: float,
     max_settle_s: float,
     verify_mass_g: float | None,
     expected_capacity_g: float | None,
@@ -216,7 +222,19 @@ def _complete_two_point(
         f"Step 2: Place the certified {mass_g:.1f} g reference mass centered in the bin "
         "and close the lid. Press Enter to measure span..."
     )
-    loaded_raw, loaded_std, _ = sample_settled_window(chip, sample_count, clock=clock)
+    loaded_raw, loaded_std, loaded_settled = sample_settled_window(
+        chip,
+        sample_count,
+        settle_stddev_counts=raw_settle_counts,
+        max_settle_s=max_settle_s,
+        clock=clock,
+    )
+    if not loaded_settled:
+        print(
+            f"  WARNING: Span reading did not settle below {raw_settle_counts:.1f} counts "
+            f"within {max_settle_s:.1f} s.",
+            file=output,
+        )
     delta_counts = loaded_raw - zero_raw
     if delta_counts <= 0:
         raise ValueError(
@@ -411,11 +429,24 @@ def run_bench_calibration(
         "Step 1: Ensure the bin is EMPTY (liner installed, lid closed). "
         "Press Enter to measure zero offset..."
     )
-    zero_raw, zero_std, _ = sample_settled_window(chip, sample_count, clock=clock)
+    raw_settle_counts = _pre_span_settle_stddev_counts(gain, settle_stddev_g)
+    zero_raw, zero_std, zero_settled = sample_settled_window(
+        chip,
+        sample_count,
+        settle_stddev_counts=raw_settle_counts,
+        max_settle_s=max_settle_s,
+        clock=clock,
+    )
     print(
         f"  Captured zero_offset={zero_raw:.2f} counts (stddev={zero_std:.2f} counts).",
         file=output,
     )
+    if not zero_settled:
+        print(
+            f"  WARNING: Zero-offset reading did not settle below {raw_settle_counts:.1f} counts "
+            f"within {max_settle_s:.1f} s.",
+            file=output,
+        )
 
     if tare_only:
         assert existing is not None
@@ -441,6 +472,7 @@ def run_bench_calibration(
             verify_return_to_zero=verify_return_to_zero,
             max_return_to_zero_g=max_return_to_zero_g,
             settle_stddev_g=settle_stddev_g,
+            raw_settle_counts=raw_settle_counts,
             max_settle_s=max_settle_s,
             verify_mass_g=verify_mass_g,
             expected_capacity_g=expected_capacity_g,
