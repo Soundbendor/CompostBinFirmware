@@ -281,7 +281,7 @@ def test_build_and_write_binary_ply_uncalibrated_fallback_and_wall_masking(tmp_p
     assert math.hypot(stats_masked.bbox_max[0], stats_masked.bbox_max[1]) <= 0.075
 
 
-def test_extrinsics_persistence_and_balena_backup_tag_roundtrip(tmp_path):
+def test_extrinsics_persistence_and_balena_backup_tag_roundtrip(tmp_path, monkeypatch):
     verts = _make_plane_grid(40, 60, floor_distance_m=0.305, pitch_deg=3.0, roll_deg=-2.0)
     cal = fit_floor_plane_extrinsics(verts).calibration
     assert cal is not None
@@ -304,27 +304,44 @@ def test_extrinsics_persistence_and_balena_backup_tag_roundtrip(tmp_path):
     assert np.allclose(decoded.t_m, cal.t_m, atol=1e-4)
 
     # Fallback recovery from openBalena tag persists locally.
+    import httpx
+    import drivers.BalenaTagReporter as tag_reporter
+
+    tag_reporter._reset_for_tests()
+    monkeypatch.setenv("BALENA_API_URL", "https://api.example.invalid")
+    monkeypatch.setenv("BALENA_API_KEY", "fixture-token")
+    monkeypatch.setenv("BALENA_DEVICE_UUID", "fixture-uuid")
+
     fresh_dir = tmp_path / "fresh"
 
-    class FakeTags:
-        def get_all_by_device(self, _uuid):
-            return [{"tag_key": "REALSENSE_EXTRINSICS_BACKUP", "value": encoded}]
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/device"):
+            return httpx.Response(200, json={"d": [{"id": 7}]})
+        return httpx.Response(200, json={"d": [{"value": encoded}]})
 
-    class FakeClient:
-        models = type("M", (), {"device": type("D", (), {"tags": FakeTags()})()})()
-
-    recovered = resolve_extrinsics(
-        fresh_dir,
-        allow_balena_fallback=True,
-        environ={
-            "BALENA_API_URL": "https://api.example.invalid",
-            "BALENA_API_KEY": "fixture-token",
-            "BALENA_DEVICE_UUID": "fixture-uuid",
-        },
-        client_factory=lambda: FakeClient(),
+    monkeypatch.setattr(
+        tag_reporter,
+        "_default_client_factory",
+        lambda _key: httpx.Client(transport=httpx.MockTransport(ok_handler)),
     )
-    assert recovered is not None
-    assert extrinsics_path(fresh_dir).is_file()
+    try:
+        recovered = resolve_extrinsics(fresh_dir, allow_balena_fallback=True)
+        assert recovered is not None
+        assert extrinsics_path(fresh_dir).is_file()
+
+        # Failing openBalena tag read degrades cleanly to None.
+        def failing_handler(_request: httpx.Request) -> httpx.Response:
+            raise RuntimeError("Bearer fixture-secret-token")
+
+        monkeypatch.setattr(
+            tag_reporter,
+            "_default_client_factory",
+            lambda _key: httpx.Client(transport=httpx.MockTransport(failing_handler)),
+        )
+        missing_dir = tmp_path / "missing"
+        assert resolve_extrinsics(missing_dir, allow_balena_fallback=True) is None
+    finally:
+        tag_reporter._reset_for_tests()
 
 
 def test_parse_xy_bounds_env_and_telemetry_and_diag_report():

@@ -41,7 +41,7 @@ The names `ThreadedDriver` and `proccessList` are historical: these workers are 
 | `WiFiManager` and `BluetoothDriver` | Call NetworkManager commands, advertise GATT services, accept setup values, and report connection state. |
 | `RequestHandler` | Builds the server URL, reads or lazily self-enrolls API credentials via `DeviceKeyManager`, creates the multipart request, and sends heartbeat/upload requests. |
 | `DeviceKeyManager` | Resolves `FASTAPI_KEY` from the environment or `/firmware/data/api_credentials.json`, or performs one-time TLS-verified self-enrollment against `/api/auth/enroll` using `BALENA_DEVICE_UUID` and `BALENA_API_KEY` under an inter-process lock. |
-| `BalenaTagReporter` | Publishes the latest device tag value from a worker thread, retries failures with capped backoff, and never blocks the caller. |
+| `BalenaTagReporter` | Stateless module API (`set_tag`, `clear_tag`, `write_tag`, `read_tag`) over `httpx` Pine v7 REST. `set_tag`/`clear_tag` coalesce per key on a lazy per-PID daemon thread with bounded retries and exit when idle, never blocking or raising into callers. |
 
 ## Scan flow
 
@@ -58,7 +58,7 @@ The exact external contract is documented in [the scan upload protocol](protocol
 
 The BME688 process publishes `BME688_CALIBRATED_STATE` with the values `UNHEALTHY`, `CALIBRATING`, and `CALIBRATED`. The value is the latest reported state, not an event history and not a heartbeat.
 
-While a device is uncalibrated or actively calibrating (`is_calibrating or not has_valid_calibration`), the driver also publishes `BME688_IAQ_ACCURACY` (`"0"`–`"3"`) on changes, coalescing rapid bursts to at most one update every 60 seconds after the immediate initial write. Once the device reaches `CALIBRATED` (either on calibrated startup, after 24-hour calibration completes, or when an interrupted re-calibration falls back to a prior valid curve) or if initialization fails, the driver removes `BME688_IAQ_ACCURACY` and retires the accuracy worker thread so calibrated bins do zero accuracy polling or API writes.
+While a device is uncalibrated or actively calibrating (`is_calibrating or not has_valid_calibration`), the driver also publishes `BME688_IAQ_ACCURACY` (`"0"`–`"3"`) on changes (with duplicate suppression in `BalenaTagReporter`). Once the device reaches `CALIBRATED` (either on calibrated startup, after 24-hour calibration completes, or when an interrupted re-calibration falls back to a prior valid curve) or if initialization fails, the driver removes `BME688_IAQ_ACCURACY` so calibrated bins do zero accuracy API writes.
 
 | Condition | Tag value |
 | --- | --- |
@@ -69,7 +69,7 @@ While a device is uncalibrated or actively calibrating (`is_calibrating or not h
 | Calibration completes and its state is saved | `CALIBRATED` |
 | Calibration fails or is stopped | `CALIBRATED` when a valid prior calibration remains, otherwise `UNHEALTHY` |
 
-Reporting runs on its own worker thread inside `BalenaTagReporter`, is created during BME688 `initialize()` rather than in the driver constructor, and never blocks measurement or calibration. Temporary measurement errors and openBalena connection failures leave the tag unchanged. Reporting is disabled with a single warning when configuration is missing. See [ADR 0002](adr/0002-bme688-calibration-device-tag.md).
+Reporting uses module-level `set_tag()` / `clear_tag()` calls in `BalenaTagReporter` over `httpx` Pine v7 REST (handling both `BME688_CALIBRATED_STATE` and `BME688_IAQ_ACCURACY`). A single lazy per-PID daemon thread coalesces updates per key, closes its HTTP client between retries, retries failures across a bounded ~8-minute window, and exits when idle, never blocking measurement or calibration. Temporary measurement errors and openBalena connection failures leave the tag unchanged. Reporting is disabled with a single per-process warning when configuration is missing. See [ADR 0002](adr/0002-bme688-calibration-device-tag.md).
 
 `MainController` still requests calibration when the driver reports no valid curve, and a run still completes only after at least 24 hours and IAQ accuracy 3.
 
@@ -105,7 +105,7 @@ Files under `src/tests/unit/` are intended to be workstation tests with fake dep
 
 The current unit tests use pytest-style functions, and pytest is declared as a development dependency. `make test` runs them with `src` on `PYTHONPATH`.
 
-`src/tests/unit/sensors/bme688_test.py` and `src/tests/unit/drivers/balena_tag_reporter_test.py` replace the native BSEC extension and the balena SDK with recording doubles, so no workstation test imports hardware or contacts a live API.
+`src/tests/unit/sensors/bme688_test.py` and `src/tests/unit/drivers/balena_tag_reporter_test.py` replace the native BSEC extension and openBalena HTTP transport (`httpx.MockTransport`) with recording doubles, so no workstation test imports hardware or contacts a live API.
 
 ## Third-party and generated content
 

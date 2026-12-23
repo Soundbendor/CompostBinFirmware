@@ -15,9 +15,12 @@ from unittest.mock import Mock, patch
 import pytest
 
 from drivers.BalenaTagReporter import (
+    ACCURACY_TAG_KEY,
     STATE_CALIBRATED,
     STATE_CALIBRATING,
     STATE_UNHEALTHY,
+    TAG_KEY,
+    _reset_for_tests as reset_tag_reporter,
 )
 from drivers.sensors.bme688_bsec_config import (
     BSEC_CONFIG_33V_3S_4D,
@@ -155,49 +158,30 @@ from drivers.sensors.BME688 import (  # noqa: E402
 SYNTHETIC_STATE = [index % 256 for index in range(BSEC_STATE_BLOB_LENGTH)]
 
 
-class RecordingReporter:
-    """
-    Stands in for BalenaTagReporter and records every requested state.
-    """
-
-    instances = []
+class _TagRecorder:
+    """Records module-level set_tag/clear_tag calls from BME688."""
 
     def __init__(self):
-        self.states = []
-        self.closed = False
-        RecordingReporter.instances.append(self)
+        self.states_by_key = {}
+        self.clear_calls_by_key = {}
 
-    def set_state(self, state):
-        self.states.append(state)
-        return True
+    @property
+    def states(self):
+        return self.states_by_key.get(TAG_KEY, [])
 
-    def close(self):
-        self.closed = True
+    @property
+    def accuracy_states(self):
+        return self.states_by_key.get(ACCURACY_TAG_KEY, [])
 
+    @property
+    def accuracy_clear_calls(self):
+        return self.clear_calls_by_key.get(ACCURACY_TAG_KEY, 0)
 
-class RecordingAccuracyReporter:
-    """
-    Stands in for the IAQ accuracy BalenaTagReporter and records set/clear calls.
-    """
+    def set_tag(self, key, value):
+        self.states_by_key.setdefault(key, []).append(value)
 
-    instances = []
-
-    def __init__(self):
-        self.states = []
-        self.clear_calls = 0
-        self.closed = False
-        RecordingAccuracyReporter.instances.append(self)
-
-    def set_state(self, state):
-        self.states.append(state)
-        return True
-
-    def clear_state(self):
-        self.clear_calls += 1
-        return True
-
-    def close(self):
-        self.closed = True
+    def clear_tag(self, key):
+        self.clear_calls_by_key[key] = self.clear_calls_by_key.get(key, 0) + 1
 
 
 class StepClock:
@@ -247,24 +231,13 @@ def raise_unavailable(self, *args, **kwargs):
 
 @pytest.fixture(name="reporter")
 def reporter_fixture():
-    """
-    Replace the openBalena reporter with a recording double.
-    """
-    RecordingReporter.instances = []
-    with patch.object(BME688, "_createReporter", lambda self: RecordingReporter()):
-        yield RecordingReporter
-
-
-@pytest.fixture(name="accuracy_reporter")
-def accuracy_reporter_fixture():
-    """
-    Replace the openBalena IAQ accuracy reporter with a recording double.
-    """
-    RecordingAccuracyReporter.instances = []
-    with patch.object(
-        BME688, "_createAccuracyReporter", lambda self: RecordingAccuracyReporter()
+    """Record openBalena tag calls emitted by BME688."""
+    recorder = _TagRecorder()
+    with (
+        patch("drivers.sensors.BME688.set_tag", recorder.set_tag),
+        patch("drivers.sensors.BME688.clear_tag", recorder.clear_tag),
     ):
-        yield RecordingAccuracyReporter
+        yield recorder
 
 
 @pytest.fixture(name="data_dir")
@@ -393,7 +366,7 @@ def test_temporary_measurement_errors_do_not_change_the_tag(reporter, data_dir):
     with patch.object(driver.sensor, "get_bsec_data", side_effect=OSError("bus error")):
         driver.measure()
 
-    assert reporter.instances[0].states == [STATE_CALIBRATED]
+    assert reporter.states == [STATE_CALIBRATED]
 
 
 def test_calibration_state_is_restored_on_initialize(reporter, data_dir):
@@ -406,7 +379,7 @@ def test_calibration_state_is_restored_on_initialize(reporter, data_dir):
     assert driver.sensor.set_sample_rate_calls == [driver.sample_rate]
     assert driver.data["calibrated"].value == 1
     assert driver.has_valid_calibration is True
-    assert reporter.instances[0].states == [STATE_CALIBRATED]
+    assert reporter.states == [STATE_CALIBRATED]
 
 
 def test_missing_calibration_file_reports_unhealthy(reporter, data_dir):
@@ -417,7 +390,7 @@ def test_missing_calibration_file_reports_unhealthy(reporter, data_dir):
     assert driver.sensor.set_bsec_state_calls == []
     assert driver.data["calibrated"].value == 0
     assert driver.data["initialized"].value == 1
-    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY]
 
 
 @pytest.mark.parametrize(
@@ -441,7 +414,7 @@ def test_malformed_calibration_file_reports_unhealthy(
     assert driver.sensor.set_bsec_state_calls == []
     assert driver.data["calibrated"].value == 0
     assert driver.data["initialized"].value == 1
-    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY]
     # The file is preserved for diagnosis.
     assert (data_dir / "bme688_state.txt").read_text() == contents
 
@@ -465,7 +438,7 @@ def test_incorrectly_sized_calibration_file_reports_unhealthy(
     assert driver.sensor.set_bsec_state_calls == []
     assert driver.data["calibrated"].value == 0
     assert driver.data["initialized"].value == 1
-    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY]
     assert (data_dir / "bme688_state.txt").exists()
 
 
@@ -476,7 +449,7 @@ def test_out_of_range_byte_values_are_rejected(reporter, data_dir):
     driver.initialize()
 
     assert driver.sensor.set_bsec_state_calls == []
-    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY]
 
 
 def test_rejected_calibration_state_reports_unhealthy(reporter, data_dir):
@@ -489,7 +462,7 @@ def test_rejected_calibration_state_reports_unhealthy(reporter, data_dir):
 
     assert driver.data["calibrated"].value == 0
     assert driver.data["initialized"].value == 1
-    assert reporter.instances[1].states == [STATE_UNHEALTHY]
+    assert reporter.states == [STATE_CALIBRATED, STATE_UNHEALTHY]
 
 
 def test_calibration_restoration_exception_reports_unhealthy(reporter, data_dir):
@@ -501,7 +474,7 @@ def test_calibration_restoration_exception_reports_unhealthy(reporter, data_dir)
         driver.initialize()
 
     assert driver.data["calibrated"].value == 0
-    assert reporter.instances[1].states == [STATE_UNHEALTHY]
+    assert reporter.states == [STATE_CALIBRATED, STATE_UNHEALTHY]
 
 
 def test_bsec_33v_lp_config_matches_vendored_artifact():
@@ -540,7 +513,7 @@ def test_bsec_config_is_applied_before_state_and_sample_rate(reporter, data_dir)
     ]
     assert driver.data["initialized"].value == 1
     assert driver.data["calibrated"].value == 1
-    assert reporter.instances[0].states == [STATE_CALIBRATED]
+    assert reporter.states == [STATE_CALIBRATED]
 
 
 @pytest.mark.parametrize(
@@ -563,7 +536,7 @@ def test_bsec_config_failure_prevents_successful_initialization(
     assert driver.data["initialized"].value == 0
     assert driver.data["calibrated"].value == 0
     assert driver.has_valid_calibration is False
-    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY]
 
 
 def test_sample_rate_failure_prevents_successful_initialization(reporter, data_dir):
@@ -577,7 +550,7 @@ def test_sample_rate_failure_prevents_successful_initialization(reporter, data_d
     assert driver.data["initialized"].value == 0
     assert driver.data["calibrated"].value == 0
     assert driver.has_valid_calibration is False
-    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY]
 
 
 def test_initialization_exception_reports_unhealthy(reporter, data_dir):
@@ -588,7 +561,7 @@ def test_initialization_exception_reports_unhealthy(reporter, data_dir):
 
     assert driver.failedToInit is True
     assert driver.data["initialized"].value == 0
-    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY]
 
 
 def test_calibration_cannot_start_after_failed_initialization(reporter, data_dir):
@@ -599,7 +572,7 @@ def test_calibration_cannot_start_after_failed_initialization(reporter, data_dir
     start_calibration(driver)
 
     assert driver.calibration_thread is None
-    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY]
 
 
 def test_calibration_start_reports_calibrating(reporter, data_dir):
@@ -614,7 +587,7 @@ def test_calibration_start_reports_calibrating(reporter, data_dir):
         release.set()
         driver.calibration_thread.join(5)
 
-    assert reporter.instances[0].states == [STATE_CALIBRATED, STATE_CALIBRATING]
+    assert reporter.states == [STATE_CALIBRATED, STATE_CALIBRATING]
 
 
 def test_duplicate_calibration_start_is_ignored(reporter, data_dir):
@@ -639,7 +612,7 @@ def test_duplicate_calibration_start_is_ignored(reporter, data_dir):
         release.set()
         thread.join(5)
 
-    assert reporter.instances[0].states == [STATE_CALIBRATED, STATE_CALIBRATING]
+    assert reporter.states == [STATE_CALIBRATED, STATE_CALIBRATING]
 
 
 def test_calibration_completion_saves_state_atomically(reporter, data_dir):
@@ -651,7 +624,7 @@ def test_calibration_completion_saves_state_atomically(reporter, data_dir):
     assert (data_dir / "bme688_state.txt").read_text() == str(SYNTHETIC_STATE)
     assert driver.data["calibrated"].value == 1
     assert driver.has_valid_calibration is True
-    assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_CALIBRATED]
+    assert reporter.states == [STATE_UNHEALTHY, STATE_CALIBRATED]
     assert list(data_dir.glob("*.tmp")) == []
 
 
@@ -665,7 +638,7 @@ def test_incomplete_elapsed_window_never_saves(reporter, data_dir):
     assert not (data_dir / "bme688_state.txt").exists()
     assert driver.data["calibrated"].value == 0
     # The bounded wait ends the run, which reports the interrupted outcome.
-    assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY, STATE_UNHEALTHY]
 
 
 def test_incomplete_accuracy_never_saves(reporter, data_dir):
@@ -678,7 +651,7 @@ def test_incomplete_accuracy_never_saves(reporter, data_dir):
 
     assert not (data_dir / "bme688_state.txt").exists()
     assert driver.data["calibrated"].value == 0
-    assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY, STATE_UNHEALTHY]
 
 
 def test_cancellation_while_waiting_for_sensor_data(reporter, data_dir):
@@ -706,7 +679,7 @@ def test_cancellation_while_waiting_for_sensor_data(reporter, data_dir):
     assert driver.calibration_thread is None
     assert driver.is_calibrating is False
     assert not (data_dir / "bme688_state.txt").exists()
-    assert reporter.instances[0].states == [
+    assert reporter.states == [
         STATE_UNHEALTHY,
         STATE_CALIBRATING,
         STATE_UNHEALTHY,
@@ -722,7 +695,7 @@ def test_stop_request_while_idle_is_harmless(reporter, data_dir):
     driver.handleEvents()
 
     assert driver.is_calibrating is False
-    assert reporter.instances[0].states == [STATE_CALIBRATED]
+    assert reporter.states == [STATE_CALIBRATED]
 
 
 def test_interrupted_calibration_recovers_to_prior_valid_calibration(
@@ -737,7 +710,7 @@ def test_interrupted_calibration_recovers_to_prior_valid_calibration(
         driver._run_calibration_thread(generation=driver.calibration_generation)
 
     assert save_state.call_count == 0
-    assert reporter.instances[0].states == [STATE_CALIBRATED, STATE_CALIBRATED]
+    assert reporter.states == [STATE_CALIBRATED, STATE_CALIBRATED]
 
 
 def test_failed_calibration_save_keeps_the_previous_file(reporter, data_dir):
@@ -751,7 +724,7 @@ def test_failed_calibration_save_keeps_the_previous_file(reporter, data_dir):
     assert (data_dir / "bme688_state.txt").read_text() == str(SYNTHETIC_STATE)
     assert list(data_dir.glob("*.tmp")) == []
     assert driver.data["calibrated"].value == 1
-    assert reporter.instances[0].states == [STATE_CALIBRATED, STATE_CALIBRATED]
+    assert reporter.states == [STATE_CALIBRATED, STATE_CALIBRATED]
 
 
 def test_calibration_thread_exception_reports_unhealthy(reporter, data_dir):
@@ -762,7 +735,7 @@ def test_calibration_thread_exception_reports_unhealthy(reporter, data_dir):
     run_calibration_loop(driver)
 
     assert not (data_dir / "bme688_state.txt").exists()
-    assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY, STATE_UNHEALTHY]
 
 
 def test_transient_read_errors_do_not_abort_calibration(reporter, data_dir):
@@ -784,7 +757,7 @@ def test_transient_read_errors_do_not_abort_calibration(reporter, data_dir):
 
     assert (data_dir / "bme688_state.txt").read_text() == str(SYNTHETIC_STATE)
     assert driver.data["calibrated"].value == 1
-    assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_CALIBRATED]
+    assert reporter.states == [STATE_UNHEALTHY, STATE_CALIBRATED]
 
 
 def test_none_readings_do_not_reset_consecutive_calibration_failure_count(
@@ -800,7 +773,7 @@ def test_none_readings_do_not_reset_consecutive_calibration_failure_count(
 
     assert not (data_dir / "bme688_state.txt").exists()
     assert driver.data["calibrated"].value == 0
-    assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY, STATE_UNHEALTHY]
 
 
 def test_save_state_write_failure_retains_the_previous_file(reporter, data_dir):
@@ -840,33 +813,43 @@ def test_an_exiting_worker_does_not_overwrite_a_newer_run(reporter, data_dir):
         driver._run_calibration_thread(generation=6)
 
     assert save_state.call_count == 0
-    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY]
     assert driver.calibration_generation == 7
 
 
-def test_measurement_continues_while_reporting_fails(reporter, data_dir):
+def test_measurement_continues_while_reporting_fails(data_dir):
+    reset_tag_reporter()
     write_state(data_dir, str(SYNTHETIC_STATE))
     driver = build_driver()
-    driver.initialize()
-    driver.tag_reporter.set_state = Mock(side_effect=RuntimeError("tag backend down"))
-
-    driver.measure()
-    driver.measure()
-    driver._reportState(STATE_CALIBRATING)
+    env = {
+        "BALENA_API_URL": "https://api.example.invalid",
+        "BALENA_API_KEY": "fixture-api-key",
+        "BALENA_DEVICE_UUID": "fixture-device-uuid",
+    }
+    with (
+        patch.dict("os.environ", env, clear=True),
+        patch(
+            "drivers.BalenaTagReporter._default_client_factory",
+            side_effect=RuntimeError("tag backend down"),
+        ),
+    ):
+        driver.initialize()
+        driver.measure()
+        driver.measure()
+        driver._reportState(STATE_CALIBRATING)
 
     assert driver.data["temperature(c)"].value == 19.61
     assert driver.data["initialized"].value == 1
-    assert driver.tag_reporter.set_state.call_count == 1
+    reset_tag_reporter()
 
 
 def test_missing_openbalena_configuration_only_disables_reporting(data_dir, caplog):
+    reset_tag_reporter()
     driver = build_driver()
     with patch.dict("os.environ", {}, clear=True), caplog.at_level("WARNING"):
         driver.initialize()
         driver._reportState(STATE_CALIBRATED)
 
-    assert driver.tag_reporter is None
-    assert driver.accuracy_reporter is None
     assert driver.data["initialized"].value == 1
     assert driver.data["calibrated"].value == 0
     warnings = [
@@ -875,7 +858,8 @@ def test_missing_openbalena_configuration_only_disables_reporting(data_dir, capl
         if "Balena device-tag reporting" in record.message
         and "is disabled" in record.message
     ]
-    assert len(warnings) == 2
+    assert len(warnings) == 1
+    reset_tag_reporter()
 
 
 def test_calibration_updates_shared_sensor_data_without_measure_stealing_samples(
@@ -953,28 +937,16 @@ def test_empty_bsec_dict_during_calibration_warmup_does_not_zero_shared_data(
     assert driver2.data["calibrated"].value == 0
 
 
-def test_kill_closes_the_reporter(reporter, accuracy_reporter, data_dir):
-    driver = build_driver()
-    driver.initialize()
-
-    driver.kill()
-
-    assert reporter.instances[0].closed is True
-    assert accuracy_reporter.instances[0].closed is True
-    assert driver.tag_reporter is None
-    assert driver.accuracy_reporter is None
-
-
 def test_calibrated_startup_removes_accuracy_tag_and_does_not_poll_in_measure(
-    reporter, accuracy_reporter, data_dir
+    reporter, data_dir
 ):
     write_state(data_dir, str(SYNTHETIC_STATE))
     driver = build_driver()
     driver.initialize()
 
-    assert reporter.instances[0].states == [STATE_CALIBRATED]
-    assert accuracy_reporter.instances[0].states == []
-    assert accuracy_reporter.instances[0].clear_calls == 1
+    assert reporter.states == [STATE_CALIBRATED]
+    assert reporter.accuracy_states == []
+    assert reporter.accuracy_clear_calls == 1
 
     # Normal measurements on a calibrated bin never re-publish the accuracy tag.
     driver.sensor.bsec_data = {**SYNTHETIC_READING, "iaq_accuracy": 2}
@@ -982,19 +954,19 @@ def test_calibrated_startup_removes_accuracy_tag_and_does_not_poll_in_measure(
     driver.sensor.bsec_data = {**SYNTHETIC_READING, "iaq_accuracy": 3}
     driver.measure()
 
-    assert accuracy_reporter.instances[0].states == []
-    assert accuracy_reporter.instances[0].clear_calls == 1
+    assert reporter.accuracy_states == []
+    assert reporter.accuracy_clear_calls == 1
 
 
 def test_uncalibrated_burnin_publishes_accuracy_then_removes_tag_on_completion(
-    reporter, accuracy_reporter, data_dir
+    reporter, data_dir
 ):
     driver = build_driver()
     driver.initialize()
 
-    assert reporter.instances[0].states == [STATE_UNHEALTHY]
-    assert accuracy_reporter.instances[0].states == ["0"]
-    assert accuracy_reporter.instances[0].clear_calls == 0
+    assert reporter.states == [STATE_UNHEALTHY]
+    assert reporter.accuracy_states == ["0"]
+    assert reporter.accuracy_clear_calls == 0
 
     # Simulate progression 0 -> 1 -> 2 -> 3 across calibration samples.
     progression = [
@@ -1007,47 +979,47 @@ def test_uncalibrated_burnin_publishes_accuracy_then_removes_tag_on_completion(
 
     run_calibration_loop(driver)
 
-    assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_CALIBRATED]
-    assert accuracy_reporter.instances[0].states == ["0", "1", "2", "3"]
-    assert accuracy_reporter.instances[0].clear_calls == 1
+    assert reporter.states == [STATE_UNHEALTHY, STATE_CALIBRATED]
+    assert reporter.accuracy_states == ["0", "1", "2", "3"]
+    assert reporter.accuracy_clear_calls == 1
 
     # Post-calibration measure() no longer publishes accuracy updates.
     driver.sensor.get_bsec_data = Mock(
         return_value={**SYNTHETIC_READING, "iaq_accuracy": 2}
     )
     driver.measure()
-    assert accuracy_reporter.instances[0].states == ["0", "1", "2", "3"]
+    assert reporter.accuracy_states == ["0", "1", "2", "3"]
 
 
 def test_failed_initialization_removes_accuracy_tag(
-    reporter, accuracy_reporter, data_dir
+    reporter, data_dir
 ):
     driver = build_driver()
 
     with patch.object(FakeBME68X, "__init__", raise_unavailable):
         driver.initialize()
 
-    assert reporter.instances[0].states == [STATE_UNHEALTHY]
-    assert accuracy_reporter.instances[0].states == []
-    assert accuracy_reporter.instances[0].clear_calls == 1
+    assert reporter.states == [STATE_UNHEALTHY]
+    assert reporter.accuracy_states == []
+    assert reporter.accuracy_clear_calls == 1
 
 
 def test_interrupted_recalibration_with_prior_valid_curve_removes_accuracy_tag(
-    reporter, accuracy_reporter, data_dir
+    reporter, data_dir
 ):
     write_state(data_dir, str(SYNTHETIC_STATE))
     driver = build_driver()
     driver.initialize()
 
-    assert accuracy_reporter.instances[0].clear_calls == 1
+    assert reporter.accuracy_clear_calls == 1
 
     with patch.object(driver, "_saveState") as save_state:
         driver.is_calibrating = False
         driver._run_calibration_thread(generation=driver.calibration_generation)
 
     assert save_state.call_count == 0
-    assert reporter.instances[0].states == [STATE_CALIBRATED, STATE_CALIBRATED]
-    assert accuracy_reporter.instances[0].clear_calls == 2
+    assert reporter.states == [STATE_CALIBRATED, STATE_CALIBRATED]
+    assert reporter.accuracy_clear_calls == 2
 
 
 def test_temp_offset_defaults_to_zero_and_reads_environment(reporter, data_dir):
@@ -1090,7 +1062,7 @@ def test_temp_offset_failure_prevents_init_and_closes_i2c(
     assert driver.data["initialized"].value == 0
     assert driver.sensor is None
     assert FakeBME68X.instances[-1].close_i2c_calls == 1
-    assert reporter.instances[0].states == [STATE_UNHEALTHY]
+    assert reporter.states == [STATE_UNHEALTHY]
 
 
 def test_polling_interval_fits_bsec_lp_jitter_window():
@@ -1199,7 +1171,7 @@ def test_periodic_checkpoint_backs_off_after_transient_failure(reporter, data_di
 
 
 def test_kill_checkpoints_calibrated_state_and_closes_i2c(
-    reporter, accuracy_reporter, data_dir
+    reporter, data_dir
 ):
     write_state(data_dir, str(SYNTHETIC_STATE))
     shutdown_state = [(index + 7) % 256 for index in range(BSEC_STATE_BLOB_LENGTH)]
@@ -1218,7 +1190,7 @@ def test_kill_checkpoints_calibrated_state_and_closes_i2c(
 
 
 def test_kill_skips_checkpoint_when_uncalibrated_and_closes_i2c(
-    reporter, accuracy_reporter, data_dir
+    reporter, data_dir
 ):
     driver = build_driver()
     driver.initialize()

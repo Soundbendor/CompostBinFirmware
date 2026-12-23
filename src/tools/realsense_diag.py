@@ -23,7 +23,7 @@ import logging
 from multiprocessing import Pipe
 from pathlib import Path
 import sys
-from time import monotonic, sleep
+from time import sleep
 from typing import Any, Iterator
 
 import numpy as np
@@ -213,8 +213,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def run_diagnostic(args: argparse.Namespace) -> int:
     from drivers.BalenaTagReporter import (
-        BalenaTagReporter,
         REALSENSE_EXTRINSICS_BACKUP_TAG_KEY,
+        write_tag,
     )
     from drivers.sensors.RealsenseCamera import RealsenseCam
 
@@ -273,18 +273,8 @@ def run_diagnostic(args: argparse.Namespace) -> int:
         saved_path = save_extrinsics_atomic(
             tare_result.calibration, extrinsics_path(args.data_dir)
         )
-        reporter = BalenaTagReporter.from_environment(
-            tag_key=REALSENSE_EXTRINSICS_BACKUP_TAG_KEY,
-        )
-        if reporter is not None:
-            encoded = encode_extrinsics_backup_tag(tare_result.calibration)
-            try:
-                reporter.set_state(encoded)
-                deadline = monotonic() + 5.0
-                while reporter.acknowledged_state != encoded and monotonic() < deadline:
-                    sleep(0.05)
-            finally:
-                reporter.close(timeout=1.0)
+        encoded = encode_extrinsics_backup_tag(tare_result.calibration)
+        write_tag(REALSENSE_EXTRINSICS_BACKUP_TAG_KEY, encoded)
 
     ply_path: Path | None = None
     if args.export_ply is not None:

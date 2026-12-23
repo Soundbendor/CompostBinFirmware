@@ -8,7 +8,6 @@ dependencies = [
     "adafruit-blinka>=9.1.0",
     "adafruit-circuitpython-mlx90640>=1.3.9",
     "adafruit-circuitpython-neopixel-spi>=1.0.16",
-    "balena-sdk==17.3.0",
     "bluez-peripheral>=0.1.7",
     "gpiod>=2.4.2",
     "httpx>=0.28.1",

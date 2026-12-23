@@ -15,12 +15,13 @@ import bsecConstants as bsec
 
 from drivers.DriverBase import DriverBase
 from drivers.BalenaTagReporter import (
-    ACCURACY_MIN_INTERVAL_SECONDS,
     ACCURACY_TAG_KEY,
     STATE_CALIBRATED,
     STATE_CALIBRATING,
     STATE_UNHEALTHY,
-    BalenaTagReporter,
+    TAG_KEY,
+    clear_tag,
+    set_tag,
 )
 from drivers.sensors.bme688_bsec_config import (
     BSEC_CONFIG_33V_3S_4D,
@@ -87,11 +88,6 @@ class BME688(DriverBase):
         self._last_state_save_time: float | None = None
         self._last_checkpoint_attempt_time: float | None = None
 
-        # Created during initialize(), inside the driver process, because they
-        # own worker threads and SDK clients.
-        self.tag_reporter = None
-        self.accuracy_reporter = None
-
         # Poll within BSEC LP's +/-187.5 ms window around its 3.0 s next_call.
         self.setLoopTime(POLL_INTERVAL_SECONDS)
 
@@ -143,8 +139,6 @@ class BME688(DriverBase):
     """
 
     def initialize(self):
-        self.tag_reporter = self._createReporter()
-        self.accuracy_reporter = self._createAccuracyReporter()
         self.has_valid_calibration = False
         self._last_state_save_time = None
         self._last_checkpoint_attempt_time = None
@@ -267,59 +261,18 @@ class BME688(DriverBase):
         return self.data
 
     """
-    Build the openBalena device-tag reporter. It owns a worker thread and an SDK
-    client, so it is created here rather than in the constructor.
-    """
-
-    def _createReporter(self) -> BalenaTagReporter | None:
-        return BalenaTagReporter.from_environment()
-
-    def _createAccuracyReporter(self) -> BalenaTagReporter | None:
-        return BalenaTagReporter.from_environment(
-            tag_key=ACCURACY_TAG_KEY,
-            min_interval_seconds=ACCURACY_MIN_INTERVAL_SECONDS,
-        )
-
-    """
-    Publish a calibration tag value. Reporting failures stay inside the
-    reporter, so a tag problem never interrupts measurement or calibration.
+    Publish calibration and accuracy tag values. Reporting failures stay inside
+    BalenaTagReporter, so a tag problem never interrupts measurement or calibration.
     """
 
     def _reportState(self, state: str) -> None:
-        reporter = self.tag_reporter
-        if reporter is None:
-            return
-
-        try:
-            reporter.set_state(state)
-        except Exception as e:
-            logging.error(
-                f"Unexpected error while reporting calibration state: {type(e).__name__}"
-            )
+        set_tag(TAG_KEY, state)
 
     def _reportAccuracy(self, accuracy: int) -> None:
-        reporter = self.accuracy_reporter
-        if reporter is None:
-            return
-
-        try:
-            reporter.set_state(str(int(accuracy)))
-        except Exception as e:
-            logging.error(
-                f"Unexpected error while reporting IAQ accuracy: {type(e).__name__}"
-            )
+        set_tag(ACCURACY_TAG_KEY, str(int(accuracy)))
 
     def _clearAccuracyTag(self) -> None:
-        reporter = self.accuracy_reporter
-        if reporter is None:
-            return
-
-        try:
-            reporter.clear_state()
-        except Exception as e:
-            logging.error(
-                f"Unexpected error while clearing IAQ accuracy tag: {type(e).__name__}"
-            )
+        clear_tag(ACCURACY_TAG_KEY)
 
     """
     Report the outcome of one calibration run unless a newer run already owns
@@ -677,23 +630,7 @@ class BME688(DriverBase):
         ):
             self._checkpointStateNow(reason="shutdown")
 
-        reporter = self.tag_reporter
-        accuracy_reporter = self.accuracy_reporter
-        self.tag_reporter = None
-        self.accuracy_reporter = None
         self._closeSensor()
-
-        if reporter is not None:
-            try:
-                reporter.close()
-            except Exception as e:
-                logging.error(f"Calibration state reporter did not shut down: {e}")
-
-        if accuracy_reporter is not None:
-            try:
-                accuracy_reporter.close()
-            except Exception as e:
-                logging.error(f"IAQ accuracy reporter did not shut down: {e}")
 
     """
     Read the calibration curve for the BME688 sensor

@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image
@@ -69,19 +69,6 @@ def _make_structured_vertices(
     buf["f1"] = yg.reshape(-1)
     buf["f2"] = zg.reshape(-1)
     return buf
-
-
-class _RecordingReporter:
-    def __init__(self):
-        self.states: list[str] = []
-        self.closed = False
-
-    def set_state(self, state: str) -> bool:
-        self.states.append(state)
-        return True
-
-    def close(self, timeout: float = 10.0) -> None:
-        self.closed = True
 
 
 def _make_fake_rs(
@@ -245,22 +232,21 @@ def test_initialize_sets_high_accuracy_preset_depth_scale_wb_and_central_ae_roi(
     fake_rs = _make_fake_rs([pipeline], [])
     module = _load_realsense_module(fake_rs)
 
-    health_reporter = _RecordingReporter()
+    recorded: list[tuple[str, str]] = []
     cam = module.RealsenseCam(
         controllerPipe=Mock(),
         white_balance_kelvin=7000.0,  # Clamped to 6500.0
-        health_reporter_factory=lambda: health_reporter,
-        backup_reporter_factory=lambda: None,
         allow_balena_extrinsics_fallback=False,
     )
     cam.data = cam.createDataDict()
-    cam.initialize()
+    with patch.object(module, "set_tag", side_effect=lambda k, v: recorded.append((k, v))):
+        cam.initialize()
 
     assert cam.initialized is True
     assert cam.data["initialized"].value == 1
     assert cam.depth_scale == pytest.approx(0.0001)
     assert cam._pipeline_active is False
-    assert health_reporter.states == ["HEALTHY"]
+    assert [v for k, v in recorded if k == "REALSENSE_HEALTH"] == ["HEALTHY"]
 
     pipeline.start.assert_called_once()
     pipeline.stop.assert_called_once()
@@ -305,8 +291,6 @@ def test_visual_preset_xu_error_does_not_abort_sensor_configuration():
 
     cam = module.RealsenseCam(
         controllerPipe=Mock(),
-        health_reporter_factory=lambda: None,
-        backup_reporter_factory=lambda: None,
         allow_balena_extrinsics_fallback=False,
     )
     cam.data = cam.createDataDict()
@@ -391,7 +375,6 @@ def test_measure_runs_6frame_disparity_chain_before_align_and_writes_atomic_outp
 
     data_dir = tmp_path / "data"
     pipe = Mock()
-    health_reporter = _RecordingReporter()
     cam = module.RealsenseCam(
         controllerPipe=pipe,
         width=16,
@@ -400,8 +383,6 @@ def test_measure_runs_6frame_disparity_chain_before_align_and_writes_atomic_outp
         data_dir=data_dir,
         warmup_frames=4,
         capture_frames=6,
-        health_reporter_factory=lambda: health_reporter,
-        backup_reporter_factory=lambda: None,
         allow_balena_extrinsics_fallback=False,
     )
     cam.testing = True
@@ -568,7 +549,7 @@ def test_chronic_low_fill_rate_reports_degraded_health_tag_and_recovers(tmp_path
     fake_rs = _make_fake_rs([pipeline], [], height=16, width=16, z_m=0.28)
     module = _load_realsense_module(fake_rs)
 
-    health_reporter = _RecordingReporter()
+    recorded: list[tuple[str, str]] = []
     pipe = Mock()
     cam = module.RealsenseCam(
         controllerPipe=pipe,
@@ -578,25 +559,23 @@ def test_chronic_low_fill_rate_reports_degraded_health_tag_and_recovers(tmp_path
         warmup_frames=0,
         capture_frames=1,
         chronic_low_fill_threshold=3,
-        health_reporter_factory=lambda: health_reporter,
-        backup_reporter_factory=lambda: None,
         allow_balena_extrinsics_fallback=False,
     )
     cam.testing = True
     cam.data = cam.createDataDict()
-    cam._ensure_reporters()
 
-    for _ in range(3):
+    with patch.object(module, "set_tag", side_effect=lambda k, v: recorded.append((k, v))):
+        for _ in range(3):
+            cam.getEvent("CAPTURE").set()
+            cam.measure()
+        assert [v for k, v in recorded if k == "REALSENSE_HEALTH"] == ["DEGRADED"]
+        assert cam.data["valid_roi_ratio"].value == 0.0
+
+        # 4th capture recovers fill rate -> HEALTHY.
         cam.getEvent("CAPTURE").set()
         cam.measure()
-    assert health_reporter.states == ["DEGRADED"]
-    assert cam.data["valid_roi_ratio"].value == 0.0
-
-    # 4th capture recovers fill rate -> HEALTHY.
-    cam.getEvent("CAPTURE").set()
-    cam.measure()
-    assert health_reporter.states == ["DEGRADED", "HEALTHY"]
-    assert cam.data["valid_roi_ratio"].value == pytest.approx(1.0)
+        assert [v for k, v in recorded if k == "REALSENSE_HEALTH"] == ["DEGRADED", "HEALTHY"]
+        assert cam.data["valid_roi_ratio"].value == pytest.approx(1.0)
 
 
 def test_tare_extrinsics_event_saves_calibration_and_publishes_backup_tag(tmp_path):
@@ -611,7 +590,7 @@ def test_tare_extrinsics_event_saves_calibration_and_publishes_backup_tag(tmp_pa
     fake_rs = _make_fake_rs([pipeline], [], height=40, width=60, z_m=0.305)
     module = _load_realsense_module(fake_rs)
 
-    backup_reporter = _RecordingReporter()
+    recorded: list[tuple[str, str]] = []
     pipe = Mock()
     data_dir = tmp_path / "data"
     cam = module.RealsenseCam(
@@ -621,15 +600,14 @@ def test_tare_extrinsics_event_saves_calibration_and_publishes_backup_tag(tmp_pa
         data_dir=data_dir,
         warmup_frames=0,
         capture_frames=2,
-        health_reporter_factory=lambda: None,
-        backup_reporter_factory=lambda: backup_reporter,
         allow_balena_extrinsics_fallback=False,
     )
     cam.testing = True
     cam.data = cam.createDataDict()
     cam.getEvent("TARE_EXTRINSICS").set()
 
-    cam.measure()
+    with patch.object(module, "set_tag", side_effect=lambda k, v: recorded.append((k, v))):
+        cam.measure()
 
     assert not cam.getEvent("TARE_EXTRINSICS").is_set()
     # TARE_EXTRINSICS must not pollute the scan controller pipe.
@@ -642,8 +620,11 @@ def test_tare_extrinsics_event_saves_calibration_and_publishes_backup_tag(tmp_pa
     loaded = load_extrinsics(cal_file)
     assert loaded is not None
     assert loaded.floor_distance_m == pytest.approx(0.305, abs=0.002)
-    assert len(backup_reporter.states) == 1
-    assert '"d":0.305' in backup_reporter.states[0]
+    backup_values = [v for k, v in recorded if k == "REALSENSE_EXTRINSICS_BACKUP"]
+    assert len(backup_values) == 1
+    assert '"d":0.305' in backup_values[0]
+
+    cam.kill()
 
 
 def test_measure_sends_error_dict_and_reports_unhealthy_when_retries_exhausted():
@@ -656,7 +637,7 @@ def test_measure_sends_error_dict_and_reports_unhealthy_when_retries_exhausted()
     fake_rs = _make_fake_rs([p1, p2], [[dev], []])
     module = _load_realsense_module(fake_rs)
 
-    health_reporter = _RecordingReporter()
+    recorded: list[tuple[str, str]] = []
     pipe = Mock()
     cam = module.RealsenseCam(
         controllerPipe=pipe,
@@ -671,21 +652,19 @@ def test_measure_sends_error_dict_and_reports_unhealthy_when_retries_exhausted()
         reset_poll_interval_s=0.01,
         reset_uvc_settle_delay_s=0.0,
         retry_backoff_s=0.0,
-        health_reporter_factory=lambda: health_reporter,
-        backup_reporter_factory=lambda: None,
         allow_balena_extrinsics_fallback=False,
     )
     cam.testing = True
     cam.data = cam.createDataDict()
-    cam._ensure_reporters()
     cam.getEvent("CAPTURE").set()
 
-    cam.measure()
+    with patch.object(module, "set_tag", side_effect=lambda k, v: recorded.append((k, v))):
+        cam.measure()
 
     assert cam.initialized is False
     assert cam.data["initialized"].value == 0
     assert not cam.getEvent("CAPTURE").is_set()
-    assert health_reporter.states == ["UNHEALTHY"]
+    assert [v for k, v in recorded if k == "REALSENSE_HEALTH"] == ["UNHEALTHY"]
     pipe.send.assert_called_once()
     sent = pipe.send.call_args[0][0]
     assert "error" in sent

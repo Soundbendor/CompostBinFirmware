@@ -1,21 +1,21 @@
-"""Publishes device health state as an openBalena device tag.
+"""Publishes and reads openBalena device tags over Pine v7 REST via httpx.
 
-The reporter spawns an on-demand worker thread when an update is queued and lets
-the thread exit automatically once openBalena acknowledges the latest value, so
-callers never block on the network and idle reporters keep no threads alive.
-Only the newest desired value is retained, and values that openBalena has
-already acknowledged are suppressed. Reporting is best effort: every failure is
-retried with exponential backoff and logged without credentials or raw request
-data, and no failure is allowed to reach the caller.
+Callers use four module-level functions (``set_tag``, ``clear_tag``,
+``write_tag``, and ``read_tag``) with no lifecycle management. Background writes
+are coalesced per key on a single lazy per-PID daemon thread that closes its
+HTTP client between retries, retries failures over a bounded ~8-minute window,
+and exits automatically once idle.
 """
 
+from __future__ import annotations
+
+from collections.abc import Sequence
 import logging
 import os
 import threading
-from collections.abc import Callable, Mapping
-from time import monotonic
-from typing import Any
 from urllib.parse import urlsplit
+
+import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -35,40 +35,39 @@ STATE_DEGRADED = "DEGRADED"
 API_URL_VARIABLE = "BALENA_API_URL"
 API_KEY_VARIABLE = "BALENA_API_KEY"
 DEVICE_UUID_VARIABLE = "BALENA_DEVICE_UUID"
-
 REQUIRED_VARIABLES = (API_URL_VARIABLE, API_KEY_VARIABLE, DEVICE_UUID_VARIABLE)
 
-# The SDK documents this setting in milliseconds. TLS verification is left at
-# the requests default; nothing here disables certificate checking.
-SDK_TIMEOUT_MILLISECONDS = "5000"
-SDK_TIMEOUT_SECONDS = 5.0
+PINE_API_VERSION = "v7"
+HTTP_TIMEOUT_SECONDS = 5.0
+# 1 initial attempt + 5 retries spanning ~8 minutes covers boot-time Wi-Fi recovery.
+RETRY_DELAYS_SECONDS: tuple[float, ...] = (5.0, 15.0, 45.0, 120.0, 300.0)
 
-ACCURACY_MIN_INTERVAL_SECONDS = 60.0
-RETRY_INITIAL_DELAY_SECONDS = 5.0
-RETRY_MAX_DELAY_SECONDS = 300.0
-SHUTDOWN_TIMEOUT_SECONDS = 10.0
+_MISSING = object()
+_state_lock = threading.Lock()
+_warned_pids: set[int] = set()
+_device_id_cache: dict[tuple[str, str], int] = {}
+_worker_lock = threading.Lock()
+_worker_pid: int | None = None
+_worker: _TagWorker | None = None
 
-_UNSET = object()
-_REMOVE_TAG = object()
+
+def _odata_quote(value: str) -> str:
+    """Quotes a string literal for an OData ``$filter`` expression."""
+    return "'" + value.replace("'", "''") + "'"
 
 
-def _balena_host_from_api_url(api_url: str) -> str | None:
-    """Reduces a configured API address to the host expected by the balena SDK.
-
-    The SDK builds `api_endpoint` as `https://api.<balena_host>/`, so a leading
-    `api.` label is removed. Both `https://api.example.invalid` and
-    `example.invalid` therefore configure the same host.
+def _pine_base_url(api_url: str) -> str | None:
+    """Normalizes ``BALENA_API_URL`` to ``https://api.<host>/v7``.
 
     Args:
-        api_url: Configured API URL or bare hostname.
+        api_url: Configured openBalena API URL or bare hostname.
 
     Returns:
-        Normalized host (including port if present), or None if unusable.
+        Normalized Pine v7 base URL, or None if unusable.
     """
     candidate = api_url.strip()
     if not candidate:
         return None
-
     if "//" not in candidate:
         candidate = f"https://{candidate}"
 
@@ -77,342 +76,356 @@ def _balena_host_from_api_url(api_url: str) -> str | None:
         return None
 
     host = parsed.hostname.removeprefix("api.")
-
     if not host:
         return None
 
-    if parsed.port:
-        return f"{host}:{parsed.port}"
-    return host
+    netloc = f"api.{host}:{parsed.port}" if parsed.port else f"api.{host}"
+    return f"https://{netloc}/{PINE_API_VERSION}"
 
 
-class _TimedRequestsProxy:
-    """Wraps balena SDK `requests` modules to enforce a default HTTP timeout.
+def _format_error(error: Exception) -> str:
+    """Formats an exception without leaking tokens, URLs, or response bodies.
 
-    `balena-sdk` 17.3.0 accepts a `timeout` setting but calls `requests` without
-    passing `timeout=`, leaving socket reads unbounded. This proxy injects a
-    default timeout while preserving explicit overrides and TLS verification.
+    Args:
+        error: Exception raised during HTTP communication.
+
+    Returns:
+        Exception class name plus numeric HTTP status code if present.
     """
-
-    def __init__(self, wrapped: Any, timeout: float = SDK_TIMEOUT_SECONDS):
-        self._wrapped = wrapped
-        self._timeout = timeout
-
-    def request(self, method: str, url: str, **kwargs: Any) -> Any:
-        kwargs.setdefault("timeout", self._timeout)
-        return self._wrapped.request(method, url, **kwargs)
-
-    def get(self, url: str, **kwargs: Any) -> Any:
-        kwargs.setdefault("timeout", self._timeout)
-        return self._wrapped.get(url, **kwargs)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._wrapped, name)
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", getattr(error, "status_code", None))
+    if isinstance(status, int) and not isinstance(status, bool):
+        return f"{type(error).__name__} HTTP {status}"
+    return type(error).__name__
 
 
-def _ensure_sdk_timeouts(timeout: float = SDK_TIMEOUT_SECONDS) -> None:
-    from balena import balena_auth, pine
+def _warn_disabled_once(message: str, *args: object) -> None:
+    pid = os.getpid()
+    with _state_lock:
+        if pid in _warned_pids:
+            return
+        _warned_pids.add(pid)
+    logger.warning(message, *args)
 
-    for module in (pine, balena_auth):
-        if not isinstance(module.requests, _TimedRequestsProxy):
-            module.requests = _TimedRequestsProxy(  # ty: ignore[invalid-assignment]
-                module.requests, timeout
+
+def _resolve_env(*, warn: bool = True) -> tuple[str, str, str] | None:
+    """Reads and validates required openBalena environment variables.
+
+    Args:
+        warn: Whether to log once per PID when configuration is missing or invalid.
+
+    Returns:
+        ``(base_url, api_key, device_uuid)`` tuple, or None when disabled.
+    """
+    values = {name: (os.getenv(name) or "").strip() for name in REQUIRED_VARIABLES}
+    missing = [name for name, value in values.items() if not value]
+    if missing:
+        if warn:
+            _warn_disabled_once(
+                "Balena device-tag reporting is disabled; missing configuration: %s",
+                ", ".join(missing),
             )
+        return None
+
+    base_url = _pine_base_url(values[API_URL_VARIABLE])
+    if base_url is None:
+        if warn:
+            _warn_disabled_once(
+                "Balena device-tag reporting is disabled; %s is not a usable API address",
+                API_URL_VARIABLE,
+            )
+        return None
+
+    return base_url, values[API_KEY_VARIABLE], values[DEVICE_UUID_VARIABLE]
 
 
-def _default_client_factory(api_host: str, api_key: str) -> Any:
-    """Builds a balena SDK client with lazy imports and enforced HTTP timeouts.
-
-    Importing and constructing the SDK happens here so that a missing or broken
-    dependency disables reporting instead of breaking driver module imports.
+def _default_client_factory(api_key: str) -> httpx.Client:
+    """Builds a TLS-verified ``httpx.Client`` authenticated with ``api_key``.
 
     Args:
-        api_host: Normalized openBalena host (without a leading `api.` label).
-        api_key: Fleet API key used to authenticate the client in memory.
+        api_key: Fleet API token sent in the ``Authorization`` header.
 
     Returns:
-        An authenticated `balena.Balena` SDK client instance.
+        Configured ``httpx.Client`` with strict TLS and bounded timeout.
     """
-    from balena import Balena
-
-    _ensure_sdk_timeouts()
-    client = Balena(
-        {
-            "balena_host": api_host,
-            "timeout": SDK_TIMEOUT_MILLISECONDS,
-            # Keep the API key in memory instead of writing ~/.balena/balena.cfg.
-            "data_directory": False,
-        }
+    return httpx.Client(
+        verify=True,
+        timeout=HTTP_TIMEOUT_SECONDS,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        },
     )
-    client.auth.login_with_token(api_key)
-    return client
 
 
-def next_retry_delay(delay: float) -> float:
-    """Doubles the retry delay, capped at `RETRY_MAX_DELAY_SECONDS`.
+def _resolve_device_id(client: httpx.Client, base_url: str, device_uuid: str) -> int:
+    """Resolves and caches the numeric openBalena device ID for ``device_uuid``."""
+    cache_key = (base_url, device_uuid)
+    with _state_lock:
+        cached = _device_id_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    response = client.get(
+        f"{base_url}/device",
+        params={"$filter": f"uuid eq {_odata_quote(device_uuid)}", "$select": "id"},
+    )
+    response.raise_for_status()
+    rows = response.json().get("d") or []
+    if not rows or "id" not in rows[0]:
+        raise LookupError("openBalena device not found")
+
+    device_id = int(rows[0]["id"])
+    with _state_lock:
+        _device_id_cache[cache_key] = device_id
+    return device_id
+
+
+def _is_unique_conflict(response: httpx.Response) -> bool:
+    """Returns True for PineJS unique-constraint conflicts across API versions."""
+    return response.status_code == 409 or (
+        response.status_code == 400 and "unique" in response.text.lower()
+    )
+
+
+def _write_with_client(
+    client: httpx.Client,
+    base_url: str,
+    device_id: int,
+    key: str,
+    value: str | None,
+) -> None:
+    """Creates, updates (on unique conflict), or removes a tag via Pine v7."""
+    tag_filter = f"device eq {device_id} and tag_key eq {_odata_quote(key)}"
+    if value is None:
+        response = client.delete(
+            f"{base_url}/device_tag",
+            params={"$filter": tag_filter},
+        )
+        response.raise_for_status()
+        return
+
+    response = client.post(
+        f"{base_url}/device_tag",
+        json={"device": device_id, "tag_key": key, "value": value},
+    )
+    if _is_unique_conflict(response):
+        response = client.patch(
+            f"{base_url}/device_tag",
+            params={"$filter": tag_filter},
+            json={"value": value},
+        )
+    response.raise_for_status()
+
+
+def _log_success(key: str, value: str | None) -> None:
+    if value is None:
+        logger.info("Removed Balena device tag %s", key)
+    else:
+        logger.info("Reported Balena device tag %s=%s", key, value)
+
+
+def read_tag(key: str) -> str | None:
+    """Reads one device tag synchronously from openBalena.
 
     Args:
-        delay: Current retry delay in seconds.
+        key: Device tag name to read.
 
     Returns:
-        Next backoff delay in seconds.
+        Trimmed tag value if present and non-empty, otherwise None. Never raises.
     """
-    return min(delay * 2, RETRY_MAX_DELAY_SECONDS)
+    resolved = _resolve_env(warn=False)
+    if resolved is None:
+        return None
+    base_url, api_key, device_uuid = resolved
+
+    try:
+        with _default_client_factory(api_key) as client:
+            device_id = _resolve_device_id(client, base_url, device_uuid)
+            response = client.get(
+                f"{base_url}/device_tag",
+                params={
+                    "$filter": f"device eq {device_id} and tag_key eq {_odata_quote(key)}",
+                    "$select": "value",
+                },
+            )
+            response.raise_for_status()
+            rows = response.json().get("d") or []
+            if rows:
+                raw_value = rows[0].get("value")
+                if isinstance(raw_value, str) and raw_value.strip():
+                    return raw_value.strip()
+    except Exception as error:  # noqa: BLE001
+        logger.warning(
+            "Unable to read Balena device tag %s (%s)",
+            key,
+            _format_error(error),
+        )
+    return None
 
 
-class BalenaTagReporter:
-    """Publishes device tag updates on an on-demand worker thread that exits when idle."""
+def write_tag(key: str, value: str | None) -> bool:
+    """Writes or removes one device tag synchronously (single attempt).
+
+    Args:
+        key: Device tag name to modify.
+        value: Tag value to set, or None to delete the tag.
+
+    Returns:
+        True if openBalena acknowledged the change, otherwise False. Never raises.
+    """
+    resolved = _resolve_env(warn=True)
+    if resolved is None:
+        return False
+    base_url, api_key, device_uuid = resolved
+
+    try:
+        with _default_client_factory(api_key) as client:
+            device_id = _resolve_device_id(client, base_url, device_uuid)
+            _write_with_client(client, base_url, device_id, key, value)
+    except Exception as error:  # noqa: BLE001
+        logger.warning(
+            "Writing Balena device tag %s failed (%s)",
+            key,
+            _format_error(error),
+        )
+        return False
+
+    _log_success(key, value)
+    return True
+
+
+class _TagWorker:
+    """Coalescing single-thread background writer with bounded retries."""
 
     def __init__(
         self,
-        tag_key: str,
-        device_uuid: str,
-        client_factory: Callable[[], Any],
-        clock: Callable[[], float] = monotonic,
-        min_interval_seconds: float = 0.0,
-    ):
-        """Initializes the reporter without starting a background thread.
-
-        Args:
-            tag_key: Device tag name to publish.
-            device_uuid: UUID of the device that owns the tag.
-            client_factory: Zero-argument callable returning an SDK client.
-            clock: Monotonic time source, injectable for deterministic tests.
-            min_interval_seconds: Minimum interval in seconds between successive
-                tag writes; rapid updates within this window coalesce to the
-                latest value.
-        """
-        self._tag_key = tag_key
-        self._device_uuid = device_uuid
-        self._client_factory = client_factory
-        self._clock = clock
-        self._min_interval_seconds = max(float(min_interval_seconds), 0.0)
-
-        self._condition = threading.Condition()
-        self._target: Any = _UNSET
-        # Never acknowledged in this process, so startup always republishes.
-        self._acknowledged: Any = _UNSET
-        self._stopping = False
-        self._worker: threading.Thread | None = None
-        self._client: Any | None = None
-        self._last_write_time: float | None = None
-
-    @classmethod
-    def from_environment(
-        cls,
-        tag_key: str = TAG_KEY,
         *,
-        min_interval_seconds: float = 0.0,
-        environ: Mapping[str, str] | None = None,
-    ) -> BalenaTagReporter | None:
-        """Builds a reporter from service environment variables.
-
-        Logs a warning and returns None when required variables are absent or
-        `BALENA_API_URL` is unusable.
-
-        Args:
-            tag_key: Device tag name to publish.
-            min_interval_seconds: Minimum interval in seconds between successive
-                tag writes.
-            environ: Optional environment mapping; defaults to `os.environ`.
-
-        Returns:
-            A configured `BalenaTagReporter`, or None when reporting is disabled.
-        """
-        source = os.environ if environ is None else environ
-        values = {name: (source.get(name) or "").strip() for name in REQUIRED_VARIABLES}
-        missing = [name for name, value in values.items() if not value]
-
-        if missing:
-            logger.warning(
-                "Balena device-tag reporting for %s is disabled; missing configuration: %s",
-                tag_key,
-                ", ".join(missing),
-            )
-            return None
-
-        api_host = _balena_host_from_api_url(values[API_URL_VARIABLE])
-        if api_host is None:
-            logger.warning(
-                "Balena device-tag reporting for %s is disabled; %s is not a usable API address",
-                tag_key,
-                API_URL_VARIABLE,
-            )
-            return None
-
-        api_key = values[API_KEY_VARIABLE]
-        return cls(
-            tag_key=tag_key,
-            device_uuid=values[DEVICE_UUID_VARIABLE],
-            client_factory=lambda: _default_client_factory(api_host, api_key),
-            min_interval_seconds=min_interval_seconds,
-        )
+        retry_delays: Sequence[float] = RETRY_DELAYS_SECONDS,
+    ) -> None:
+        self._retry_delays = tuple(retry_delays)
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._desired: dict[str, str | None] = {}
+        self._dirty: set[str] = set()
+        self._active = False
 
     @property
-    def tag_key(self) -> str:
-        """Device tag key managed by this reporter."""
-        return self._tag_key
+    def is_active(self) -> bool:
+        """Whether the background drain thread is currently running."""
+        with self._lock:
+            return self._active
 
-    @property
-    def acknowledged_state(self) -> str | None:
-        """Most recent tag value acknowledged by openBalena, if any."""
-        with self._condition:
-            return self._acknowledged if isinstance(self._acknowledged, str) else None
-
-    @property
-    def is_worker_alive(self) -> bool:
-        """Whether a background publishing worker thread is currently active."""
-        with self._condition:
-            return self._worker is not None and self._worker.is_alive()
-
-    def set_state(self, state: str) -> bool:
-        """Queues a tag value for publication without contacting openBalena.
-
-        Args:
-            state: Desired tag value to publish.
-
-        Returns:
-            True if the value was queued for publication, or False if the
-            reporter is stopping or the value duplicates the current target.
-        """
-        return self._enqueue(state)
-
-    def clear_state(self) -> bool:
-        """Queues removal of the device tag without contacting openBalena.
-
-        Returns:
-            True if tag removal was newly queued, or False if the reporter is
-            stopping or removal is already pending/acknowledged.
-        """
-        return self._enqueue(_REMOVE_TAG)
-
-    def close(self, timeout: float = SHUTDOWN_TIMEOUT_SECONDS) -> None:
-        """Stops any active worker thread and waits up to `timeout` seconds for exit.
-
-        Any unpublished state is dropped; the next process start derives the
-        state again from initialization and saved calibration.
-
-        Args:
-            timeout: Maximum time in seconds to wait for the worker to join.
-        """
-        with self._condition:
-            self._stopping = True
-            self._condition.notify_all()
-            worker = self._worker
-
-        if (
-            worker is not None
-            and worker.is_alive()
-            and threading.current_thread() is not worker
-        ):
-            worker.join(timeout)
-
-    def _enqueue(self, target: Any) -> bool:
-        with self._condition:
-            if self._stopping or target == self._target:
+    def submit(self, key: str, value: str | None) -> bool:
+        """Queues the latest value for ``key`` and starts the drain thread if idle."""
+        with self._lock:
+            if self._desired.get(key, _MISSING) == value:
                 return False
-
-            self._target = target
-            if self._worker is None:
-                worker = threading.Thread(
-                    target=self._run,
-                    name=f"balena-tag-reporter-{self._tag_key.lower()}",
-                    daemon=True,
-                )
-                self._worker = worker
+            # Enqueue new tag key.
+            self._desired[key] = value
+            self._dirty.add(key)
+            self._wake.set()
+            # If http worker thread is not currently online, spawn it.
+            if not self._active:
+                self._active = True
                 try:
-                    worker.start()
+                    threading.Thread(
+                        target=self._drain,
+                        name="balena-tag",
+                        daemon=True,
+                    ).start()
                 except Exception:
-                    self._worker = None
+                    self._active = False
                     raise
-            self._condition.notify_all()
             return True
 
-    def _wait_while_target(self, target: Any, deadline: float) -> bool:
-        with self._condition:
-            while (
-                not self._stopping
-                and self._target == target
-                and self._clock() < deadline
-            ):
-                self._condition.wait(timeout=max(deadline - self._clock(), 0.0))
-            return not self._stopping and self._target == target
+    def _drain(self) -> None:
+        """Submit HTTP requests to write tags to server sequentially."""
+        try:
+            while True:
+                with self._lock:
+                    if not self._dirty:
+                        self._active = False
+                        return
+                    key = next(iter(self._dirty))
+                    value = self._desired[key]
 
-    def _run(self) -> None:
-        delay = RETRY_INITIAL_DELAY_SECONDS
-        while True:
-            with self._condition:
-                if self._stopping or self._target == self._acknowledged:
-                    self._worker = None
-                    return
-                target = self._target
+                if self._deliver(key, value):
+                    with self._lock:
+                        if self._desired.get(key, _MISSING) == value:
+                            self._dirty.discard(key)
+        # Set inactive flag before exiting thread.
+        finally:
+            with self._lock:
+                self._active = False
 
-            if (
-                target is not _REMOVE_TAG
-                and self._min_interval_seconds > 0.0
-                and self._last_write_time is not None
-                and not self._wait_while_target(
-                    target, self._last_write_time + self._min_interval_seconds
+    def _deliver(self, key: str, value: str | None) -> bool:
+        """Returns True when acked or retries exhausted; False if superseded."""
+        for attempt, delay in enumerate((*self._retry_delays, None), start=1):
+            # Clear before calling write_tag so a concurrent submit() never loses its wakeup.
+            self._wake.clear()
+            if write_tag(key, value):
+                return True
+            with self._lock:
+                if self._desired.get(key, _MISSING) != value:
+                    return False
+            if delay is None:
+                logger.warning(
+                    "Giving up on Balena device tag %s after %d attempts",
+                    key,
+                    attempt,
                 )
-            ):
-                delay = RETRY_INITIAL_DELAY_SECONDS
-                continue
+                return True
+            self._wake.wait(delay)
+            with self._lock:
+                if self._desired.get(key, _MISSING) != value:
+                    return False
+        return True
 
-            with self._condition:
-                if self._stopping or self._target != target:
-                    delay = RETRY_INITIAL_DELAY_SECONDS
-                    continue
-                # Once we attempt a write, the previously acknowledged value
-                # can no longer be assumed to match openBalena.
-                self._acknowledged = _UNSET
 
-            try:
-                if self._client is None:
-                    self._client = self._client_factory()
-                if target is _REMOVE_TAG:
-                    self._client.models.device.tags.remove(
-                        self._device_uuid, self._tag_key
-                    )
-                else:
-                    self._client.models.device.tags.set(
-                        self._device_uuid, self._tag_key, target
-                    )
-            except Exception as error:  # noqa: BLE001
-                self._log_failure(error)
-                if self._wait_while_target(target, self._clock() + delay):
-                    delay = next_retry_delay(delay)
-                else:
-                    delay = RETRY_INITIAL_DELAY_SECONDS
-                continue
+def set_tag(key: str, value: str | None) -> None:
+    """Queues a tag update (or None to delete) without blocking.
 
-            delay = RETRY_INITIAL_DELAY_SECONDS
-            self._last_write_time = None if target is _REMOVE_TAG else self._clock()
-            with self._condition:
-                if not self._stopping and self._target == target:
-                    self._acknowledged = target
-
-            if target is _REMOVE_TAG:
-                logger.info("Removed Balena device tag %s", self._tag_key)
-            else:
-                logger.info("Reported Balena device tag %s=%s", self._tag_key, target)
-
-    def _log_failure(self, error: Exception) -> None:
-        """Logs a publishing failure without leaking credentials or payloads.
-
-        Only the exception type (and numeric HTTP status code, if present) is
-        recorded so credentials and request payloads cannot reach the logs.
-
-        Args:
-            error: Exception raised by the SDK client or transport layer.
-        """
-        status_code = getattr(error, "status_code", None)
-        if isinstance(status_code, int) and not isinstance(status_code, bool):
-            detail = f"{type(error).__name__} HTTP {status_code}"
-        else:
-            detail = type(error).__name__
-
-        logger.warning(
-            "Reporting Balena device tag %s failed (%s); will retry",
-            self._tag_key,
-            detail,
+    Args:
+        key: Device tag name to update.
+        value: Desired tag value, or None to delete the tag.
+    """
+    global _worker, _worker_pid
+    try:
+        if _resolve_env(warn=True) is None:
+            return
+        pid = os.getpid()
+        with _worker_lock:
+            # If HTTP tag worker thread is not already live, spawn it.
+            if _worker is None or _worker_pid != pid:
+                _worker = _TagWorker()
+                _worker_pid = pid
+            worker = _worker
+        # Submit key for queueing
+        worker.submit(key, value)
+    except Exception as error:  # noqa: BLE001
+        logger.error(
+            "Unexpected error queueing Balena tag %s (%s)",
+            key,
+            type(error).__name__,
         )
+
+
+def clear_tag(key: str) -> None:
+    """Queues removal of a device tag without blocking.
+
+    Args:
+        key: Device tag name to remove.
+    """
+    set_tag(key, None)
+
+
+def _reset_for_tests() -> None:
+    """Clears per-process caches, warning latch, and active worker reference."""
+    global _worker, _worker_pid
+    with _state_lock:
+        _warned_pids.clear()
+        _device_id_cache.clear()
+    with _worker_lock:
+        _worker = None
+        _worker_pid = None

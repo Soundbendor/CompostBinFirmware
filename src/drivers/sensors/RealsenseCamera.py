@@ -18,12 +18,12 @@ from PIL import Image
 import pyrealsense2 as rs
 
 from drivers.BalenaTagReporter import (
-    BalenaTagReporter,
     REALSENSE_EXTRINSICS_BACKUP_TAG_KEY,
     REALSENSE_HEALTH_TAG_KEY,
     STATE_DEGRADED,
     STATE_HEALTHY,
     STATE_UNHEALTHY,
+    set_tag,
 )
 from drivers.DriverBase import DriverBase
 from helpers.realsense_geometry import (
@@ -187,8 +187,6 @@ class RealsenseCam(DriverBase):
         reset_uvc_settle_delay_s: float = DEFAULT_RESET_UVC_SETTLE_DELAY_S,
         retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
         chronic_low_fill_threshold: int = DEFAULT_CHRONIC_LOW_FILL_THRESHOLD,
-        health_reporter_factory: Callable[[], BalenaTagReporter | None] | None = None,
-        backup_reporter_factory: Callable[[], BalenaTagReporter | None] | None = None,
         allow_balena_extrinsics_fallback: bool = True,
     ):
         super().__init__("Realsense")
@@ -272,14 +270,6 @@ class RealsenseCam(DriverBase):
         self._consecutive_low_fill_count = 0
         self._allow_balena_extrinsics_fallback = bool(allow_balena_extrinsics_fallback)
 
-        # Reporter factories are invoked inside initialize(), never in __init__(),
-        # so multiprocessing worker startup never inherits live background threads.
-        self._health_reporter_factory = health_reporter_factory
-        self._backup_reporter_factory = backup_reporter_factory
-        self.health_reporter: BalenaTagReporter | None = None
-        self.backup_reporter: BalenaTagReporter | None = None
-        self._reporters_initialized = False
-
         self.controllerConnection = controllerPipe
 
         # Events handled by measure().
@@ -311,31 +301,14 @@ class RealsenseCam(DriverBase):
         self.initialized = bool(flag)
         self._set_shared_value("initialized", 1 if flag else 0)
 
-    def _ensure_reporters(self) -> None:
-        if self._reporters_initialized:
-            return
-        self._reporters_initialized = True
-        if self._health_reporter_factory is not None:
-            self.health_reporter = self._health_reporter_factory()
-        else:
-            self.health_reporter = BalenaTagReporter.from_environment(
-                tag_key=REALSENSE_HEALTH_TAG_KEY,
-            )
-
-        if self._backup_reporter_factory is not None:
-            self.backup_reporter = self._backup_reporter_factory()
-        else:
-            self.backup_reporter = BalenaTagReporter.from_environment(
-                tag_key=REALSENSE_EXTRINSICS_BACKUP_TAG_KEY,
-            )
-
     def _report_health(self, state: str) -> None:
-        if self.health_reporter is not None:
-            self.health_reporter.set_state(state)
+        set_tag(REALSENSE_HEALTH_TAG_KEY, state)
 
     def _report_extrinsics_backup(self, calibration: ExtrinsicsCalibration) -> None:
-        if self.backup_reporter is not None:
-            self.backup_reporter.set_state(encode_extrinsics_backup_tag(calibration))
+        set_tag(
+            REALSENSE_EXTRINSICS_BACKUP_TAG_KEY,
+            encode_extrinsics_backup_tag(calibration),
+        )
 
     def _load_or_refresh_extrinsics(self, *, allow_balena_fallback: bool = False) -> ExtrinsicsCalibration | None:
         cal_file = extrinsics_path(self.data_dir)
@@ -952,7 +925,6 @@ class RealsenseCam(DriverBase):
     """
 
     def initialize(self):
-        self._ensure_reporters()
         self._load_or_refresh_extrinsics(allow_balena_fallback=True)
 
         for attempt in range(1, 3):
@@ -1052,7 +1024,6 @@ class RealsenseCam(DriverBase):
         gate, and (when ``save=True`` and all checks pass) atomically persist
         ``realsense_extrinsics.json`` and mirror the compact backup tag.
         """
-        self._ensure_reporters()
         try:
             self._ensure_pipeline_objects()
             profile = self._start_pipeline()
@@ -1149,15 +1120,11 @@ class RealsenseCam(DriverBase):
             capture_event.clear()
 
     """
-    Release RealSense pipeline and background tag reporters on shutdown.
+    Release RealSense pipeline on shutdown.
     """
 
     def kill(self):
         self._stop_pipeline_safely()
-        if self.health_reporter is not None:
-            self.health_reporter.close()
-        if self.backup_reporter is not None:
-            self.backup_reporter.close()
 
     """
     Format a timestamped media filename inside self.data_dir, e.g.

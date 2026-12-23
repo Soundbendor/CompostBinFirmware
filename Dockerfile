@@ -183,7 +183,7 @@ RUN rm -rf /firmware/src/tests
 RUN --mount=type=bind,source=src/tests/smoke/test_audio_decoder.py,target=/tmp/test_audio_decoder.py \
     PYTHONPATH=/firmware/src /firmware/.venv/bin/python3 /tmp/test_audio_decoder.py \
     && PYTHONPATH=/firmware/src /firmware/.venv/bin/python3 -c "\
-import ctypes, balena, bluez_peripheral, bme68x, gpiod, httpx, numpy, onnx_asr, onnxruntime, PIL, pyaudio, pyrealsense2; \
+import ctypes, bluez_peripheral, bme68x, gpiod, httpx, numpy, onnx_asr, onnxruntime, PIL, pyaudio, pyrealsense2; \
 ctypes.CDLL('liblgpio.so.1'); \
 from drivers.sensors.AudioTranscriber import AudioTranscriber; \
 t = AudioTranscriber('/firmware/models/parakeet-tdt-0.6b-v3', '/firmware/models/silero-vad'); \

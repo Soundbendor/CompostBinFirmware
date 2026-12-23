@@ -16,7 +16,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Callable, Mapping
+from typing import Any, Mapping
 
 import numpy as np
 
@@ -893,58 +893,29 @@ def decode_extrinsics_backup_tag(raw: str) -> ExtrinsicsCalibration | None:
 def read_extrinsics_from_balena_tag(
     *,
     tag_key: str = "REALSENSE_EXTRINSICS_BACKUP",
-    environ: Mapping[str, str] | None = None,
-    client_factory: Callable[[], Any] | None = None,
 ) -> ExtrinsicsCalibration | None:
-    """
-    Best-effort read of the compact RealSense extrinsics backup tag from openBalena.
+    """Reads the compact RealSense extrinsics backup tag from openBalena.
+
     Never raises; returns None when unconfigured, missing, or unreachable.
+
+    Args:
+        tag_key: openBalena device tag key storing the encoded extrinsics JSON.
+
+    Returns:
+        Decoded ``ExtrinsicsCalibration`` if available and valid, else None.
     """
-    from drivers.BalenaTagReporter import (
-        API_KEY_VARIABLE,
-        API_URL_VARIABLE,
-        DEVICE_UUID_VARIABLE,
-        REQUIRED_VARIABLES,
-        _balena_host_from_api_url,
-        _default_client_factory,
-    )
+    from drivers.BalenaTagReporter import read_tag
 
-    source = os.environ if environ is None else environ
-    values = {name: (source.get(name) or "").strip() for name in REQUIRED_VARIABLES}
-    if any(not v for v in values.values()):
+    raw_val = read_tag(tag_key)
+    if not raw_val:
         return None
-
-    api_host = _balena_host_from_api_url(values[API_URL_VARIABLE])
-    if api_host is None:
-        return None
-
-    try:
-        client = (
-            client_factory()
-            if client_factory is not None
-            else _default_client_factory(api_host, values[API_KEY_VARIABLE])
-        )
-        tags = client.models.device.tags.get_all_by_device(values[DEVICE_UUID_VARIABLE])
-        for tag in tags or ():
-            if isinstance(tag, Mapping) and tag.get("tag_key") == tag_key:
-                raw_val = tag.get("value")
-                if isinstance(raw_val, str) and raw_val.strip():
-                    return decode_extrinsics_backup_tag(raw_val)
-    except Exception as exc:
-        logging.warning(
-            "Unable to read Balena device tag %s (%s); continuing without backup",
-            tag_key,
-            type(exc).__name__,
-        )
-    return None
+    return decode_extrinsics_backup_tag(raw_val)
 
 
 def resolve_extrinsics(
     data_dir: str | Path,
     *,
     allow_balena_fallback: bool = True,
-    environ: Mapping[str, str] | None = None,
-    client_factory: Callable[[], Any] | None = None,
 ) -> ExtrinsicsCalibration | None:
     """
     Resolve D401 floor-leveling extrinsics:
@@ -960,9 +931,7 @@ def resolve_extrinsics(
     if not allow_balena_fallback:
         return None
 
-    recovered = read_extrinsics_from_balena_tag(
-        environ=environ, client_factory=client_factory
-    )
+    recovered = read_extrinsics_from_balena_tag()
     if recovered is not None:
         try:
             save_extrinsics_atomic(recovered, local_file)

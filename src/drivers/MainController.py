@@ -13,7 +13,7 @@ import uuid
 import logging
 from multiprocessing import Pipe, Queue
 
-from drivers.BalenaTagReporter import BalenaTagReporter, SERIAL_TAG_KEY
+from drivers.BalenaTagReporter import SERIAL_TAG_KEY, set_tag
 from drivers.DriverManager import DriverManager
 from drivers.NetworkDriver import BluetoothDriver, WiFiManager
 from drivers.sensors.AsyncPublisher import AsyncPublisher
@@ -80,7 +80,6 @@ class MainController:
     def __init__(self) -> None:
         self.is_initialized = False
         self._manual_scan_requested = False
-        self.serial_reporter: BalenaTagReporter | None = None
         calibration = CalibrationLoader("CalibrationDetails.json")
 
         if not os.path.exists("../data/"):
@@ -411,42 +410,19 @@ class MainController:
         self.publisherQueue.put((uid, fileNames, self.manager.getJSON(), None))
         return True
 
-    def _createSerialReporter(self) -> BalenaTagReporter | None:
-        return BalenaTagReporter.from_environment(tag_key=SERIAL_TAG_KEY)
-
     def _readSerial(self) -> str:
         return read_cpu_serial()
 
     def _publishSerialTag(self) -> None:
         serial = self._readSerial()
-        if not _is_valid_serial(serial):
-            return
-
-        reporter = self._createSerialReporter()
-        self.serial_reporter = reporter
-        if reporter is None:
-            return
-
-        try:
-            reporter.set_state(serial.strip())
-        except Exception as e:
-            logging.error(
-                f"Unexpected error while reporting device serial tag: {type(e).__name__}"
-            )
+        if _is_valid_serial(serial):
+            set_tag(SERIAL_TAG_KEY, serial.strip())
 
     """
     Shutdown device connected via the DriverManager
     """
 
     def kill(self):
-        reporter = getattr(self, "serial_reporter", None)
-        self.serial_reporter = None
-        if reporter is not None:
-            try:
-                reporter.close()
-            except Exception as e:
-                logging.error(f"Device serial reporter did not shut down: {e}")
-
         manager = getattr(self, "manager", None)
         if manager is not None:
             manager.kill()
