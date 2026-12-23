@@ -278,7 +278,6 @@ class BME688(DriverBase):
         return BalenaTagReporter.from_environment(
             tag_key=ACCURACY_TAG_KEY,
             min_interval_seconds=ACCURACY_MIN_INTERVAL_SECONDS,
-            warn_on_missing=False,
         )
 
     """
@@ -316,7 +315,7 @@ class BME688(DriverBase):
             return
 
         try:
-            reporter.clear_state(retire=True)
+            reporter.clear_state()
         except Exception as e:
             logging.error(
                 f"Unexpected error while clearing IAQ accuracy tag: {type(e).__name__}"

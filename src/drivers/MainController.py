@@ -412,10 +412,7 @@ class MainController:
         return True
 
     def _createSerialReporter(self) -> BalenaTagReporter | None:
-        return BalenaTagReporter.from_environment(
-            tag_key=SERIAL_TAG_KEY,
-            warn_on_missing=False,
-        )
+        return BalenaTagReporter.from_environment(tag_key=SERIAL_TAG_KEY)
 
     def _readSerial(self) -> str:
         return read_cpu_serial()

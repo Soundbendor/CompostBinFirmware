@@ -275,7 +275,6 @@ def run_diagnostic(args: argparse.Namespace) -> int:
         )
         reporter = BalenaTagReporter.from_environment(
             tag_key=REALSENSE_EXTRINSICS_BACKUP_TAG_KEY,
-            warn_on_missing=False,
         )
         if reporter is not None:
             encoded = encode_extrinsics_backup_tag(tare_result.calibration)

@@ -320,7 +320,6 @@ class RealsenseCam(DriverBase):
         else:
             self.health_reporter = BalenaTagReporter.from_environment(
                 tag_key=REALSENSE_HEALTH_TAG_KEY,
-                warn_on_missing=False,
             )
 
         if self._backup_reporter_factory is not None:
@@ -328,7 +327,6 @@ class RealsenseCam(DriverBase):
         else:
             self.backup_reporter = BalenaTagReporter.from_environment(
                 tag_key=REALSENSE_EXTRINSICS_BACKUP_TAG_KEY,
-                warn_on_missing=False,
             )
 
     def _report_health(self, state: str) -> None:

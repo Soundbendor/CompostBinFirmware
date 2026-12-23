@@ -6,7 +6,7 @@ This plan migrates the firmware from its 9-process `multiprocessing` polling loo
 > **Unchanged External & Persistent Contracts**
 > - **Server HTTP contract ([scan-upload.md](../protocols/scan-upload.md)):** `POST /api/scan` multipart layout, field names, `token` header, and `colorImage_YYYY-MM-DD--HH-MM-SS.jpg` filename convention remain identical.
 > - **Mobile BLE contract ([bluetooth.md](../protocols/bluetooth.md)):** GATT service/characteristic UUIDs (`31415924535897932384626433832790` + `2791..2794`, `ABC0`, `BEEF`) and JSON payloads remain identical.
-> - **OpenBalena tags:** `BME688_CALIBRATED_STATE`, `BME688_IAQ_ACCURACY`, and `RPI_SERIAL` behavior remains identical.
+> - **OpenBalena tags:** `BME688_CALIBRATED_STATE`, `BME688_IAQ_ACCURACY`, `RPI_SERIAL`, `REALSENSE_HEALTH`, and `REALSENSE_EXTRINSICS_BACKUP` key/value contracts remain identical.
 > - **Bidirectional OTA compatibility (`cachedData.dat`):** For the initial release, offline queue snapshots continue serializing the legacy nested `data` schema alongside any new metadata so **both** forward OTA upgrades and emergency fleet rollbacks preserve unsent offline scans.
 
 ---
@@ -82,7 +82,57 @@ Keep the new coordination layer under **~250 lines of standard Python + `AnyIO`*
 
 ---
 
-## 4. Phased Implementation Roadmap
+## 4. Proposed `BalenaTagService` Async Refactoring
+
+Today, [BalenaTagReporter.py](../../src/drivers/BalenaTagReporter.py) spans ~450 lines of lock/condition-variable state machinery and manages **5 separate on-demand worker threads and SDK clients across 3 processes** (`RPI_SERIAL` in [MainController.py](../../src/drivers/MainController.py#L414-L435), `BME688_CALIBRATED_STATE` + `BME688_IAQ_ACCURACY` in [BME688.py](../../src/drivers/sensors/BME688.py#L274-L281), and `REALSENSE_HEALTH` + `REALSENSE_EXTRINSICS_BACKUP` in [RealsenseCamera.py](../../src/drivers/sensors/RealsenseCamera.py#L314-L330)). Meanwhile, one-shot callers must either duplicate env/client wiring ([realsense_geometry.py](../../src/helpers/realsense_geometry.py#L893-L939)) or spawn a worker thread and busy-poll `acknowledged_state` ([realsense_diag.py](../../src/tools/realsense_diag.py#L276-L287)).
+
+In the single-process `asyncio` + `AnyIO` runtime, this collapses into one long-lived `BalenaTagService` task owned by the root `anyio.TaskGroup`:
+
+### Proposed API
+
+```python
+class BalenaTagService:
+    # Non-blocking, fire-and-forget methods for sensor loops (never raise; coalesce latest value per key)
+    def set(self, key: str, value: str) -> None: ...
+    def clear(self, key: str) -> None: ...
+
+    # Direct async methods for one-shot callers (realsense_diag.py, extrinsics recovery)
+    async def publish_now(self, key: str, value: str) -> bool: ...
+    async def read(self, key: str) -> str | None: ...
+
+    # Long-lived background task run inside the root anyio.TaskGroup
+    async def run(self) -> None: ...
+```
+
+### Complexity Eliminated
+
+| Current Mechanism in `BalenaTagReporter` | Replacement in `BalenaTagService` |
+| --- | --- |
+| 5 per-tag on-demand threads + `threading.Condition` | 1 shared `anyio` task + `anyio.Event` wakeup; dict mutations between `await` points are atomic on the event loop. |
+| Manual `close()`, `_stopping`, `worker.join(timeout)`, and `_sequence` / `_in_flight_state` tracking | Structured cancellation via the root `anyio.TaskGroup` (`SIGTERM` immediately cancels `anyio.sleep()` and in-flight HTTP calls); per-key desired vs. acknowledged dicts handle coalescing. |
+| Duplicate client/retry state per tag across 3 processes | Single shared HTTP client and tag state table inside the consolidated process. |
+| Busy-wait loop in [realsense_diag.py](../../src/tools/realsense_diag.py#L282-L285) and duplicate client setup in [realsense_geometry.py](../../src/helpers/realsense_geometry.py#L893-L939) | Direct `await tags.publish_now(...)` and `await tags.read(...)`. |
+
+### Preserved Behavioral Invariants
+
+- **Non-blocking, fault-isolated callers:** `set()` and `clear()` remain synchronous in-memory updates that never contact the network or raise into sensor tasks.
+- **Convergence & deduplication:** Only the latest desired value per tag is retained; already-acknowledged values are skipped, and startup always republishes so drifted tags converge.
+- **Resilient retries & secret safety:** Failed writes retry with capped exponential backoff (`5 s` doubling to `300 s`), logging only `type(error).__name__` and numeric HTTP status codes so `BALENA_API_KEY` never reaches logs.
+- **Optional per-key minimum interval:** If still desired for `BME688_IAQ_ACCURACY` burn-in oscillation, a simple per-key monotonic timestamp check before writing preserves the 60 s coalesce window.
+- **Graceful unconfigured mode:** Missing or malformed `BALENA_API_URL`, `BALENA_API_KEY`, or `BALENA_DEVICE_UUID` logs one warning at service startup and turns all methods into no-ops.
+
+### Transport Options (`httpx.AsyncClient` vs. `balena-sdk`)
+
+1. **Recommended — Direct `httpx.AsyncClient` against openBalena Pine REST:** `httpx>=0.28.1` is already locked in [pyproject.toml](../../pyproject.toml#L14) and used by `AsyncPublisher`. Resolving the numeric device ID once (`GET /v<N>/device?$filter=uuid eq '...'&$select=id`) and performing `device_tag` `GET`/`POST`/`PATCH`/`DELETE` with `httpx.Timeout(5.0)` eliminates `balena-sdk==17.3.0`, `_TimedRequestsProxy`, `_ensure_sdk_timeouts`, `"data_directory": False`, and all worker threads. *Prerequisite:* verify the deployed openBalena server's Pine API version (`v6` vs. `v7`) against an authorized device before cutover (per [ADR 0002](../adr/0002-bme688-calibration-device-tag.md#L62)).
+2. **Fallback — Keep `balena-sdk==17.3.0` behind `anyio.to_thread.run_sync`:** Still simplifies the concurrency layer into one `BalenaTagService`, but requires retaining `_TimedRequestsProxy` because `anyio.fail_after(5.0)` cannot abort a blocked synchronous `requests` socket inside a worker thread.
+
+### Staging Strategy
+
+Leave the existing threaded `BalenaTagReporter` untouched during Phase 2 to isolate sensor-migration risk, then replace it with `BalenaTagService` in **Phase 3** alongside the `httpx.AsyncClient` migration for `RequestHandler` and `AsyncPublisher`. Record the architectural shift as an update/superseding note to [ADR 0002](../adr/0002-bme688-calibration-device-tag.md).
+
+---
+
+## 5. Phased Implementation Roadmap
 
 > [!TIP]
 > **Preserve Existing Hardware Fakes & Unit Tests**
@@ -115,9 +165,12 @@ Keep the new coordination layer under **~250 lines of standard Python + `AnyIO`*
 - **`RequestHandler`, `DeviceKeyManager`, & `AsyncPublisher`:**
   - Add async methods on `RequestHandler` using a long-lived `httpx.AsyncClient` and `contextlib.ExitStack` to close all 5 upload file descriptors deterministically.
   - Convert `AsyncPublisher` into an async consumer reading `ScanJob`s from a `MemoryObjectReceiveStream`, caching completed `faster-whisper` transcriptions in `OfflineScanStore` so upload retries never re-transcribe audio, and running `AudioTranscriber` inside a 1-worker `ProcessPoolExecutor` (or thread limiter).
+- **`BalenaTagService` (replacing `BalenaTagReporter`):**
+  - Replace the 5 per-tag [BalenaTagReporter.py](../../src/drivers/BalenaTagReporter.py) worker threads with one shared `BalenaTagService` task in the root `anyio.TaskGroup` (Section 4), migrating [realsense_geometry.py](../../src/helpers/realsense_geometry.py#L893-L939) to `await tags.read(...)` and [realsense_diag.py](../../src/tools/realsense_diag.py#L276-L287) to `await tags.publish_now(...)`.
+  - Swap `balena-sdk==17.3.0` + `_TimedRequestsProxy` for `httpx.AsyncClient` once the deployed openBalena Pine API version is confirmed (or keep the SDK behind `anyio.to_thread.run_sync` as a fallback).
 
 ### Phase 4 — Orchestrator Cutover, Cleanup & Deployment Hardening
-- Replace [MainController.py](../../src/drivers/MainController.py) and [main.py](../../src/main.py) with `anyio.run(run_firmware, backend="asyncio")` and `anyio.open_signal_receiver(signal.SIGINT, signal.SIGTERM)` for deterministic teardown (`LEDService` off, RealSense stopped, `ProcessPoolExecutor` shut down, `BalenaTagReporter` closed).
+- Replace [MainController.py](../../src/drivers/MainController.py) and [main.py](../../src/main.py) with `anyio.run(run_firmware, backend="asyncio")` and `anyio.open_signal_receiver(signal.SIGINT, signal.SIGTERM)` for deterministic teardown (`LEDService` off, RealSense stopped, `ProcessPoolExecutor` shut down, `BalenaTagService` cancelled).
 - Remove [DriverManager.py](../../src/drivers/DriverManager.py), [ThreadedDriver.py](../../src/drivers/ThreadedDriver.py), and [DriverBase.py](../../src/drivers/DriverBase.py) (alongside [driver_manager_test.py](../../src/tests/unit/drivers/driver_manager_test.py) and [threaded_driver_test.py](../../src/tests/unit/drivers/threaded_driver_test.py)), replacing [main_controller_capture_test.py](../../src/tests/unit/drivers/main_controller_capture_test.py) with full async orchestrator tests (lid-close happy path, RealSense timeout/abort cleanup, muted open-lid boot, concurrent upload + capture LED priority, `SIGTERM` shutdown).
 - Update manual hardware scripts (`src/tests/*Test.py`) to run via `anyio.run(...)`.
 - Update [docker-compose.yml](../../deploy/docker-compose.yml) to add `init: true`, `stop_grace_period: 30s`, and `PYTHONUNBUFFERED=1`.
@@ -125,7 +178,7 @@ Keep the new coordination layer under **~250 lines of standard Python + `AnyIO`*
 
 ---
 
-## 5. Verification & Hardware Acceptance Criteria
+## 6. Verification & Hardware Acceptance Criteria
 
 1. **Workstation Suite (`make check && make test`):**
    - All unit tests pass without hardware, DBus, GPIO, I2C, SPI, audio devices, or network access.
@@ -142,8 +195,9 @@ Keep the new coordination layer under **~250 lines of standard Python + `AnyIO`*
 
 ---
 
-## 6. Open Design Decisions Before Execution
+## 7. Open Design Decisions Before Execution
 
 1. **`AudioTranscriber` isolation:** Run `faster-whisper` in a **1-worker `ProcessPoolExecutor`** (isolates ~300 MB model weights and OpenMP CPU bursts from sensor/BLE timing; 2 processes total) vs. a **dedicated worker thread** (`CapacityLimiter(1)`; 1 process total).
 2. **Phase 0 C-extension safety patch:** Include the buffer/pointer fixes in vendored [bme68xmodule.c](../../bme68x-python-library-bsec2.6.1.0/bme68xmodule.c) in Phase 0 before single-process cutover vs. keeping this refactor strictly Python-only first.
 3. **Offline queue storage:** Keep atomic `cachedData.dat` JSON with the bidirectional `v0.2.0` compatibility adapter for this refactor vs. migrating directly to SQLite (`queue.db`) at the same time.
+4. **OpenBalena tag transport (Section 4):** Replace `balena-sdk==17.3.0` with direct `httpx.AsyncClient` Pine REST calls (eliminates `_TimedRequestsProxy` and the SDK dependency once the fleet's openBalena Pine version is verified) vs. keeping `balena-sdk` wrapped in `anyio.to_thread.run_sync` with `_TimedRequestsProxy`.

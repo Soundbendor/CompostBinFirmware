@@ -184,7 +184,7 @@ class RecordingAccuracyReporter:
 
     def __init__(self):
         self.states = []
-        self.clear_calls = []
+        self.clear_calls = 0
         self.closed = False
         RecordingAccuracyReporter.instances.append(self)
 
@@ -192,8 +192,8 @@ class RecordingAccuracyReporter:
         self.states.append(state)
         return True
 
-    def clear_state(self, *, retire=False):
-        self.clear_calls.append(retire)
+    def clear_state(self):
+        self.clear_calls += 1
         return True
 
     def close(self):
@@ -872,9 +872,10 @@ def test_missing_openbalena_configuration_only_disables_reporting(data_dir, capl
     warnings = [
         record
         for record in caplog.records
-        if "device-tag reporting is disabled" in record.message
+        if "Balena device-tag reporting" in record.message
+        and "is disabled" in record.message
     ]
-    assert len(warnings) == 1
+    assert len(warnings) == 2
 
 
 def test_calibration_updates_shared_sensor_data_without_measure_stealing_samples(
@@ -973,7 +974,7 @@ def test_calibrated_startup_removes_accuracy_tag_and_does_not_poll_in_measure(
 
     assert reporter.instances[0].states == [STATE_CALIBRATED]
     assert accuracy_reporter.instances[0].states == []
-    assert accuracy_reporter.instances[0].clear_calls == [True]
+    assert accuracy_reporter.instances[0].clear_calls == 1
 
     # Normal measurements on a calibrated bin never re-publish the accuracy tag.
     driver.sensor.bsec_data = {**SYNTHETIC_READING, "iaq_accuracy": 2}
@@ -982,7 +983,7 @@ def test_calibrated_startup_removes_accuracy_tag_and_does_not_poll_in_measure(
     driver.measure()
 
     assert accuracy_reporter.instances[0].states == []
-    assert accuracy_reporter.instances[0].clear_calls == [True]
+    assert accuracy_reporter.instances[0].clear_calls == 1
 
 
 def test_uncalibrated_burnin_publishes_accuracy_then_removes_tag_on_completion(
@@ -993,7 +994,7 @@ def test_uncalibrated_burnin_publishes_accuracy_then_removes_tag_on_completion(
 
     assert reporter.instances[0].states == [STATE_UNHEALTHY]
     assert accuracy_reporter.instances[0].states == ["0"]
-    assert accuracy_reporter.instances[0].clear_calls == []
+    assert accuracy_reporter.instances[0].clear_calls == 0
 
     # Simulate progression 0 -> 1 -> 2 -> 3 across calibration samples.
     progression = [
@@ -1008,7 +1009,7 @@ def test_uncalibrated_burnin_publishes_accuracy_then_removes_tag_on_completion(
 
     assert reporter.instances[0].states == [STATE_UNHEALTHY, STATE_CALIBRATED]
     assert accuracy_reporter.instances[0].states == ["0", "1", "2", "3"]
-    assert accuracy_reporter.instances[0].clear_calls == [True]
+    assert accuracy_reporter.instances[0].clear_calls == 1
 
     # Post-calibration measure() no longer publishes accuracy updates.
     driver.sensor.get_bsec_data = Mock(
@@ -1028,7 +1029,7 @@ def test_failed_initialization_removes_accuracy_tag(
 
     assert reporter.instances[0].states == [STATE_UNHEALTHY]
     assert accuracy_reporter.instances[0].states == []
-    assert accuracy_reporter.instances[0].clear_calls == [True]
+    assert accuracy_reporter.instances[0].clear_calls == 1
 
 
 def test_interrupted_recalibration_with_prior_valid_curve_removes_accuracy_tag(
@@ -1038,7 +1039,7 @@ def test_interrupted_recalibration_with_prior_valid_curve_removes_accuracy_tag(
     driver = build_driver()
     driver.initialize()
 
-    assert accuracy_reporter.instances[0].clear_calls == [True]
+    assert accuracy_reporter.instances[0].clear_calls == 1
 
     with patch.object(driver, "_saveState") as save_state:
         driver.is_calibrating = False
@@ -1046,7 +1047,7 @@ def test_interrupted_recalibration_with_prior_valid_curve_removes_accuracy_tag(
 
     assert save_state.call_count == 0
     assert reporter.instances[0].states == [STATE_CALIBRATED, STATE_CALIBRATED]
-    assert accuracy_reporter.instances[0].clear_calls == [True, True]
+    assert accuracy_reporter.instances[0].clear_calls == 2
 
 
 def test_temp_offset_defaults_to_zero_and_reads_environment(reporter, data_dir):

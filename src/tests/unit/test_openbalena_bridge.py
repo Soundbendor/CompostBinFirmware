@@ -127,10 +127,7 @@ class SerialBridgeTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
-        from_env.assert_called_once_with(
-            tag_key=SERIAL_TAG_KEY,
-            warn_on_missing=False,
-        )
+        from_env.assert_called_once_with(tag_key=SERIAL_TAG_KEY)
         fake_reporter.set_state.assert_called_once_with("10000000abcdef01")
         self.assertIs(controller.serial_reporter, fake_reporter)
 
@@ -172,10 +169,7 @@ class SerialBridgeTests(unittest.TestCase):
         ):
             controller._publishSerialTag()
 
-        from_env.assert_called_once_with(
-            tag_key=SERIAL_TAG_KEY,
-            warn_on_missing=False,
-        )
+        from_env.assert_called_once_with(tag_key=SERIAL_TAG_KEY)
         self.assertIsNone(controller.serial_reporter)
 
     def test_publish_serial_tag_catches_unexpected_set_state_errors(self):

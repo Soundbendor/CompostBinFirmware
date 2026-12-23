@@ -10,6 +10,7 @@ import time
 
 import pytest
 
+import drivers.BalenaTagReporter as balena_tag_reporter_module
 from drivers.BalenaTagReporter import (
     ACCURACY_MIN_INTERVAL_SECONDS,
     ACCURACY_TAG_KEY,
@@ -36,10 +37,7 @@ API_URL = "https://api.example.invalid"
 
 
 class FrozenClock:
-    """
-    Monotonic clock that never advances, so the throttle window stays open and
-    every retry deadline has already passed.
-    """
+    """Monotonic clock that never advances, holding retry waits open until stopped."""
 
     def __init__(self, now=1_000.0):
         self.now = now
@@ -289,7 +287,7 @@ def test_reverting_to_acknowledged_state_while_new_state_is_in_flight(calls):
     ]
 
 
-def test_reverting_to_acknowledged_state_during_retry_backoff(calls):
+def test_reverting_to_acknowledged_state_during_retry_backoff(calls, caplog):
     failed_calibrating = threading.Event()
 
     class RetryingTagResource:
@@ -311,9 +309,15 @@ def test_reverting_to_acknowledged_state_during_retry_backoff(calls):
         assert reporter.set_state(STATE_UNHEALTHY) is True
         assert wait_for(lambda: reporter.acknowledged_state == STATE_UNHEALTHY)
 
-        assert reporter.set_state(STATE_CALIBRATING) is True
-        assert failed_calibrating.wait(5.0)
-        assert wait_for(lambda: reporter._last_failure_log is not None)
+        with caplog.at_level("WARNING"):
+            assert reporter.set_state(STATE_CALIBRATING) is True
+            assert failed_calibrating.wait(5.0)
+            assert wait_for(
+                lambda: any(
+                    "Reporting Balena device tag" in record.message
+                    for record in caplog.records
+                )
+            )
 
         # Reverting to UNHEALTHY must not be suppressed by acknowledged_state == UNHEALTHY.
         assert reporter.set_state(STATE_UNHEALTHY) is True
@@ -373,33 +377,43 @@ def test_retry_backoff_doubles_to_the_documented_maximum():
     assert observed[-1] == RETRY_MAX_DELAY_SECONDS
 
 
-def test_backoff_is_abandoned_when_a_newer_state_arrives(calls):
-    failures = [RuntimeError] * 100
-    reporter = make_reporter(lambda: FakeClient(calls, failures=failures))
-    try:
-        reporter.set_state(STATE_CALIBRATING)
-        assert wait_for(lambda: reporter._last_failure_log is not None)
-        stale_sequence = reporter._sequence - 1
-        assert reporter._wait_before_retry(5.0, stale_sequence) is None
-    finally:
-        reporter.close()
+def test_backoff_is_abandoned_when_a_newer_state_arrives(calls, caplog):
+    failed = threading.Event()
 
+    class FailCalibrating:
+        def set(self, device_uuid, tag_key, value):
+            calls.append((device_uuid, tag_key, value))
+            if value == STATE_CALIBRATING:
+                failed.set()
+                raise RuntimeError("offline")
 
-def test_failure_logs_are_throttled(calls, caplog):
-    failures = [RuntimeError] * 50
-    reporter = make_reporter(lambda: FakeClient(calls, failures=failures), FrozenClock())
+    client = type("Client", (), {"models": FakeModels(FakeDevice(FailCalibrating()))})()
+    # Real monotonic clock puts CALIBRATING into a 5s retry sleep; queueing
+    # UNHEALTHY must interrupt that sleep immediately.
+    reporter = BalenaTagReporter(
+        tag_key=TAG_KEY,
+        device_uuid=DEVICE_UUID,
+        client_factory=lambda: client,
+    )
     try:
         with caplog.at_level("WARNING"):
-            reporter.set_state(STATE_UNHEALTHY)
-            assert wait_for(lambda: reporter._last_failure_log is not None)
-            time.sleep(0.2)
+            reporter.set_state(STATE_CALIBRATING)
+            assert failed.wait(5.0)
+            assert wait_for(
+                lambda: any(
+                    "Reporting Balena device tag" in record.message
+                    for record in caplog.records
+                )
+            )
+
+        started = time.monotonic()
+        assert reporter.set_state(STATE_UNHEALTHY) is True
+        assert wait_for(lambda: reporter.acknowledged_state == STATE_UNHEALTHY)
+        assert time.monotonic() - started < 2.0
     finally:
         reporter.close()
 
-    warnings = [
-        record for record in caplog.records if "Reporting Balena device tag" in record.message
-    ]
-    assert len(warnings) == 1
+    assert [value for _, _, value in calls] == [STATE_CALIBRATING, STATE_UNHEALTHY]
 
 
 def test_failure_logs_omit_credentials_and_request_details(calls, caplog):
@@ -408,7 +422,12 @@ def test_failure_logs_omit_credentials_and_request_details(calls, caplog):
     try:
         with caplog.at_level("WARNING"):
             reporter.set_state(STATE_UNHEALTHY)
-            assert wait_for(lambda: reporter._last_failure_log is not None)
+            assert wait_for(
+                lambda: any(
+                    "Reporting Balena device tag" in record.message
+                    for record in caplog.records
+                )
+            )
     finally:
         reporter.close()
 
@@ -417,12 +436,18 @@ def test_failure_logs_omit_credentials_and_request_details(calls, caplog):
     assert "RuntimeError" in text
 
 
-def test_from_environment_builds_the_sdk_client(calls):
+def test_from_environment_builds_the_sdk_client(calls, monkeypatch):
     built = []
 
-    def client_factory():
-        built.append(True)
+    def fake_default_client_factory(api_host, api_key):
+        built.append((api_host, api_key))
         return FakeClient(calls)
+
+    monkeypatch.setattr(
+        balena_tag_reporter_module,
+        "_default_client_factory",
+        fake_default_client_factory,
+    )
 
     reporter = BalenaTagReporter.from_environment(
         environ={
@@ -430,7 +455,6 @@ def test_from_environment_builds_the_sdk_client(calls):
             API_KEY_VARIABLE: "fixture-api-key",
             DEVICE_UUID_VARIABLE: DEVICE_UUID,
         },
-        client_factory=client_factory,
     )
     try:
         assert reporter is not None
@@ -441,10 +465,11 @@ def test_from_environment_builds_the_sdk_client(calls):
     finally:
         reporter.close()
 
+    assert built == [("example.invalid", "fixture-api-key")]
     assert calls == [(DEVICE_UUID, TAG_KEY, STATE_CALIBRATED)]
 
 
-def test_from_environment_is_disabled_and_warns_once_without_credentials(caplog):
+def test_from_environment_is_disabled_and_warns_without_credentials(caplog):
     with caplog.at_level("WARNING"):
         reporter = BalenaTagReporter.from_environment(environ={})
 
@@ -452,7 +477,7 @@ def test_from_environment_is_disabled_and_warns_once_without_credentials(caplog)
     warnings = [
         record
         for record in caplog.records
-        if "device-tag reporting is disabled" in record.message
+        if "is disabled" in record.message and TAG_KEY in record.message
     ]
     assert len(warnings) == 1
     for name in (API_URL_VARIABLE, API_KEY_VARIABLE, DEVICE_UUID_VARIABLE):
@@ -485,7 +510,12 @@ def test_failure_logs_include_http_status_code_without_response_body(calls, capl
     try:
         with caplog.at_level("WARNING"):
             reporter.set_state(STATE_UNHEALTHY)
-            assert wait_for(lambda: reporter._last_failure_log is not None)
+            assert wait_for(
+                lambda: any(
+                    "Reporting Balena device tag" in record.message
+                    for record in caplog.records
+                )
+            )
     finally:
         reporter.close()
 
@@ -577,9 +607,7 @@ def test_min_interval_publishes_first_update_immediately_and_coalesces_bursts(ca
     ]
 
 
-def test_clear_state_with_retire_bypasses_min_interval_removes_tag_and_exits_worker(
-    calls,
-):
+def test_clear_state_bypasses_min_interval_removes_tag_and_exits_worker(calls):
     removals = []
     reporter = BalenaTagReporter(
         tag_key=ACCURACY_TAG_KEY,
@@ -588,18 +616,20 @@ def test_clear_state_with_retire_bypasses_min_interval_removes_tag_and_exits_wor
         min_interval_seconds=ACCURACY_MIN_INTERVAL_SECONDS,
     )
     try:
+        assert reporter.is_worker_alive is False
         assert reporter.set_state("0") is True
         assert wait_for(lambda: len(calls) == 1)
+        assert wait_for(lambda: not reporter.is_worker_alive)
 
         started = time.monotonic()
-        assert reporter.clear_state(retire=True) is True
+        assert reporter.clear_state() is True
         assert wait_for(lambda: len(removals) == 1)
         assert time.monotonic() - started < 2.0
         assert wait_for(lambda: not reporter.is_worker_alive)
         assert reporter.acknowledged_state is None
 
         # Duplicate clear_state is suppressed once removal is acknowledged.
-        assert reporter.clear_state(retire=True) is False
+        assert reporter.clear_state() is False
         assert len(removals) == 1
     finally:
         reporter.close()
@@ -607,7 +637,7 @@ def test_clear_state_with_retire_bypasses_min_interval_removes_tag_and_exits_wor
     assert removals == [(DEVICE_UUID, ACCURACY_TAG_KEY)]
 
 
-def test_set_state_restarts_retired_worker(calls):
+def test_worker_spawns_on_demand_and_exits_when_idle(calls):
     removals = []
     reporter = BalenaTagReporter(
         tag_key=ACCURACY_TAG_KEY,
@@ -615,21 +645,23 @@ def test_set_state_restarts_retired_worker(calls):
         client_factory=lambda: FakeClient(calls, removals=removals),
     )
     try:
-        assert reporter.clear_state(retire=True) is True
+        assert reporter.is_worker_alive is False
+
+        assert reporter.clear_state() is True
         assert wait_for(lambda: len(removals) == 1)
         assert wait_for(lambda: not reporter.is_worker_alive)
 
         assert reporter.set_state("2") is True
         assert wait_for(lambda: len(calls) == 1)
         assert wait_for(lambda: reporter.acknowledged_state == "2")
-        assert reporter.is_worker_alive is True
+        assert wait_for(lambda: not reporter.is_worker_alive)
     finally:
         reporter.close()
 
     assert calls == [(DEVICE_UUID, ACCURACY_TAG_KEY, "2")]
 
 
-def test_clear_state_retries_failures_before_retiring(calls):
+def test_clear_state_retries_failures_before_exiting(calls):
     removals = []
     failures = [RuntimeError("offline"), RuntimeError("still offline")]
     reporter = BalenaTagReporter(
@@ -639,25 +671,13 @@ def test_clear_state_retries_failures_before_retiring(calls):
         clock=AdvancingClock(),
     )
     try:
-        assert reporter.clear_state(retire=True) is True
+        assert reporter.clear_state() is True
         assert wait_for(lambda: len(removals) == 3)
         assert wait_for(lambda: not reporter.is_worker_alive)
     finally:
         reporter.close()
 
     assert removals == [(DEVICE_UUID, ACCURACY_TAG_KEY)] * 3
-
-
-def test_from_environment_warn_on_missing_false_emits_no_warnings(caplog):
-    with caplog.at_level("WARNING"):
-        reporter = BalenaTagReporter.from_environment(
-            tag_key=ACCURACY_TAG_KEY,
-            environ={},
-            warn_on_missing=False,
-        )
-
-    assert reporter is None
-    assert caplog.records == []
 
 
 if __name__ == "__main__":
