@@ -4,7 +4,7 @@
 
 The firmware runs on Raspberry Pi 5 devices inside a privileged ARM64 Balena container. It collects sensor and media data when the lid closes, provides Bluetooth-based setup and local feedback, retains uploads while offline, and sends multipart scans to the Smart Compost Bin server.
 
-The current application is Python 3.14 managed by `uv`. Native components include Intel RealSense (`librealsense2`/`pyrealsense2`), Bosch BSEC/BME68x, Raspberry Pi GPIO/I2C/SPI libraries (`gpiod`, `lgpio`), and ONNX Runtime (`onnxruntime` + pure-Python `onnx-asr` running NVIDIA Parakeet-TDT-0.6B-v3 and Silero VAD; see [ADR 0003](adr/0003-parakeet-tdt-onnx-asr.md)). Image encoding uses `numpy` and `Pillow` (no OpenCV).
+The current application is Python 3.14 managed by `uv`. Native components include Intel RealSense (`librealsense2`/`pyrealsense2`), Bosch BSEC/BME68x, Raspberry Pi GPIO/I2C/SPI libraries (`gpiod`, `lgpio`), and ONNX Runtime (`onnxruntime` + pure-Python `onnx-asr` running NVIDIA Parakeet-TDT-0.6B-v3 and Silero VAD; see [ADR 0003](adr/0003-parakeet-tdt-onnx-asr.md)). Image encoding uses `numpy` and `Pillow` (no OpenCV), and 3D PLY mesh transforms/export use `trimesh`.
 
 ## Current process topology
 

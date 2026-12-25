@@ -1,13 +1,13 @@
-"""Unit tests for pure-NumPy RealSense D401 geometry, binary PLY, and SE(3) extrinsics helpers."""
+"""Unit tests for NumPy + trimesh RealSense D401 geometry, binary PLY, and SE(3) extrinsics helpers."""
 
 from __future__ import annotations
 
 import math
 from pathlib import Path
-import struct
 
 import numpy as np
 import pytest
+import trimesh
 
 from helpers.realsense_geometry import (
     ExtrinsicsCalibration,
@@ -65,45 +65,10 @@ def _make_plane_grid(
     return np.stack((xg, yg, zg), axis=2)
 
 
-def _parse_binary_ply(path: Path):
+def _read_ply_header(path: Path) -> str:
     raw = path.read_bytes()
     marker = b"end_header\n"
-    idx = raw.index(marker)
-    header_text = raw[:idx].decode("ascii")
-    body = raw[idx + len(marker) :]
-
-    vertex_count = 0
-    face_count = 0
-    for line in header_text.splitlines():
-        if line.startswith("element vertex "):
-            vertex_count = int(line.split()[-1])
-        elif line.startswith("element face "):
-            face_count = int(line.split()[-1])
-
-    vertex_dtype = np.dtype(
-        [
-            ("x", "<f4"),
-            ("y", "<f4"),
-            ("z", "<f4"),
-            ("nx", "<f4"),
-            ("ny", "<f4"),
-            ("nz", "<f4"),
-            ("red", "u1"),
-            ("green", "u1"),
-            ("blue", "u1"),
-        ]
-    )
-    face_dtype = np.dtype(
-        [("count", "u1"), ("i0", "<i4"), ("i1", "<i4"), ("i2", "<i4")]
-    )
-
-    v_bytes = vertex_count * vertex_dtype.itemsize
-    f_bytes = face_count * face_dtype.itemsize
-    assert len(body) == v_bytes + f_bytes
-
-    verts = np.frombuffer(body[:v_bytes], dtype=vertex_dtype)
-    faces = np.frombuffer(body[v_bytes:], dtype=face_dtype)
-    return header_text, verts, faces
+    return raw[: raw.index(marker)].decode("ascii")
 
 
 def test_colorize_depth_metric_rgb_maps_window_and_paints_invalid_black():
@@ -240,26 +205,58 @@ def test_build_and_write_binary_ply_clips_outliers_caps_edges_and_applies_extrin
     assert stats.bbox_min[2] == pytest.approx(0.0, abs=0.002)
     assert stats.bbox_max[2] == pytest.approx(0.060, abs=0.002)
 
-    header, v_arr, f_arr = _parse_binary_ply(ply_path)
+    header = _read_ply_header(ply_path)
     assert "format binary_little_endian 1.0" in header
     assert "property float nx" in header
-    assert len(v_arr) == stats.vertex_count
-    assert len(f_arr) == stats.face_count
-    assert np.all(f_arr["count"] == 3)
+
+    loaded = trimesh.load(ply_path, process=False)
+    assert isinstance(loaded, trimesh.Trimesh)
+    assert len(loaded.vertices) == stats.vertex_count
+    assert len(loaded.faces) == stats.face_count
+    assert np.all(loaded.visual.vertex_colors[:, :3] == np.array([10, 120, 220], dtype=np.uint8))
 
     # Every emitted triangle must strictly obey the 18 mm edge length cap.
-    xyz = np.column_stack((v_arr["x"], v_arr["y"], v_arr["z"]))
-    p0 = xyz[f_arr["i0"]]
-    p1 = xyz[f_arr["i1"]]
-    p2 = xyz[f_arr["i2"]]
+    xyz = np.asarray(loaded.vertices, dtype=np.float64)
+    faces = np.asarray(loaded.faces, dtype=np.int32)
+    p0 = xyz[faces[:, 0]]
+    p1 = xyz[faces[:, 1]]
+    p2 = xyz[faces[:, 2]]
     assert np.max(np.linalg.norm(p1 - p0, axis=1)) <= 0.0181
     assert np.max(np.linalg.norm(p2 - p1, axis=1)) <= 0.0181
     assert np.max(np.linalg.norm(p0 - p2, axis=1)) <= 0.0181
 
     # Normals should be unit-length and point upward (+Z).
-    normals = np.column_stack((v_arr["nx"], v_arr["ny"], v_arr["nz"]))
+    normals = np.asarray(loaded.vertex_normals, dtype=np.float64)
     assert np.allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1e-4)
     assert np.all(normals[:, 2] > 0.99)
+
+
+def test_build_and_write_binary_ply_handles_empty_and_zero_face_meshes(tmp_path):
+    # 1. Completely empty frame (all depths outside [min_depth_m, max_depth_m])
+    empty_verts = np.zeros((8, 8, 3), dtype=np.float64)
+    rgb = np.full((8, 8, 3), (12, 34, 56), dtype=np.uint8)
+    empty_ply = tmp_path / "empty.ply"
+    empty_stats = build_and_write_binary_ply(empty_verts, rgb, empty_ply)
+    assert empty_stats.vertex_count == 0
+    assert empty_stats.face_count == 0
+    assert empty_stats.bbox_min is None
+    assert empty_ply.stat().st_size > 0
+    assert "format binary_little_endian 1.0" in _read_ply_header(empty_ply)
+
+    # 2. Valid points spaced wider than max_edge_m -> 0 faces, retains valid vertices
+    sparse_verts = _make_plane_grid(6, 6, floor_distance_m=0.305)
+    sparse_rgb = np.full((6, 6, 3), (90, 80, 70), dtype=np.uint8)
+    sparse_ply = tmp_path / "sparse.ply"
+    sparse_stats = build_and_write_binary_ply(
+        sparse_verts, sparse_rgb, sparse_ply, max_edge_m=0.001
+    )
+    assert sparse_stats.vertex_count == 36
+    assert sparse_stats.face_count == 0
+    assert sparse_stats.bbox_min is not None and sparse_stats.bbox_max is not None
+    assert sparse_ply.stat().st_size > 0
+    sparse_header = _read_ply_header(sparse_ply)
+    assert "format binary_little_endian 1.0" in sparse_header
+    assert "property float nx" not in sparse_header
 
 
 def test_build_and_write_binary_ply_uncalibrated_fallback_and_wall_masking(tmp_path):
