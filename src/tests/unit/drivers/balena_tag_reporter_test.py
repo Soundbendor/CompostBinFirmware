@@ -20,7 +20,6 @@ from drivers.BalenaTagReporter import (
     API_URL_VARIABLE,
     DEVICE_UUID_VARIABLE,
     HTTP_TIMEOUT_SECONDS,
-    REALSENSE_EXTRINSICS_BACKUP_TAG_KEY,
     REALSENSE_HEALTH_TAG_KEY,
     SERIAL_TAG_KEY,
     STATE_CALIBRATED,
@@ -163,7 +162,6 @@ def test_tag_key_contracts():
     assert ACCURACY_TAG_KEY == "BME688_IAQ_ACCURACY"
     assert SERIAL_TAG_KEY == "RPI_SERIAL"
     assert REALSENSE_HEALTH_TAG_KEY == "REALSENSE_HEALTH"
-    assert REALSENSE_EXTRINSICS_BACKUP_TAG_KEY == "REALSENSE_EXTRINSICS_BACKUP"
 
 
 def test_pine_base_url_normalization():
@@ -200,7 +198,7 @@ def test_read_and_write_tag_upsert_delete_cache_device_id_and_redact_errors(
     conflict_status, monkeypatch, caplog
 ):
     server = FakePineServer(
-        initial_tags={REALSENSE_EXTRINSICS_BACKUP_TAG_KEY: '  {"d":0.305}  '},
+        initial_tags={REALSENSE_HEALTH_TAG_KEY: "  HEALTHY  "},
         conflict_status=conflict_status,
     )
     for name in (API_URL_VARIABLE, API_KEY_VARIABLE, DEVICE_UUID_VARIABLE):
@@ -211,7 +209,7 @@ def test_read_and_write_tag_upsert_delete_cache_device_id_and_redact_errors(
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(module, "_default_client_factory", lambda _key: server.client_factory())
 
-    assert read_tag(REALSENSE_EXTRINSICS_BACKUP_TAG_KEY) == '{"d":0.305}'
+    assert read_tag(REALSENSE_HEALTH_TAG_KEY) == "HEALTHY"
     assert read_tag("MISSING") is None
 
     assert write_tag(TAG_KEY, STATE_CALIBRATING) is True

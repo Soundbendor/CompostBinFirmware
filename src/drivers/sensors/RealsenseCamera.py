@@ -18,7 +18,6 @@ from PIL import Image
 import pyrealsense2 as rs
 
 from drivers.BalenaTagReporter import (
-    REALSENSE_EXTRINSICS_BACKUP_TAG_KEY,
     REALSENSE_HEALTH_TAG_KEY,
     STATE_DEGRADED,
     STATE_HEALTHY,
@@ -34,20 +33,12 @@ from helpers.realsense_geometry import (
     DEFAULT_MAX_DEPTH_M,
     DEFAULT_MAX_EDGE_M,
     DEFAULT_MIN_DEPTH_M,
-    ExtrinsicsCalibration,
-    FloorTareResult,
     JET_LUT_RGB,
     build_and_write_binary_ply,
     colorize_depth_metric_rgb,
     compute_depth_telemetry,
     compute_roi_bounds,
-    encode_extrinsics_backup_tag,
-    extrinsics_path,
-    fit_floor_plane_extrinsics,
-    load_extrinsics,
     parse_xy_bounds_env,
-    resolve_extrinsics,
-    save_extrinsics_atomic,
 )
 
 DEFAULT_CAMERA_WIDTH = 848
@@ -76,12 +67,6 @@ SPATIAL_FILTER_HOLE_FILL = 1.0
 TEMPORAL_FILTER_SMOOTH_ALPHA = 0.4
 TEMPORAL_FILTER_SMOOTH_DELTA = 20.0
 TEMPORAL_FILTER_PERSISTENCE = 3.0
-
-# Shared tare status codes exposed in DriverBase.data["tare_status"].
-TARE_STATUS_IDLE = 0
-TARE_STATUS_SUCCESS = 1
-TARE_STATUS_FAILED_HEALTH = -1
-TARE_STATUS_ERROR = -2
 
 _JET_LUT_RGB = JET_LUT_RGB
 
@@ -152,10 +137,10 @@ def _set_processing_option(block: Any, option: Any, value: float) -> None:
 
 
 class RealsenseCam(DriverBase):
-    """
-    Intel RealSense D401/D405 on-demand capture driver with disparity-domain
-    spatial/temporal filtering, rigid SE(3) floor-leveled binary PLY export,
-    metric depth visualization, atomic staging, and health telemetry.
+    """Intel RealSense D401/D405 on-demand capture driver.
+
+    Handles disparity-domain spatial/temporal filtering, median-centered binary
+    PLY export, metric depth visualization, atomic staging, and health telemetry.
     """
 
     def __init__(
@@ -187,7 +172,6 @@ class RealsenseCam(DriverBase):
         reset_uvc_settle_delay_s: float = DEFAULT_RESET_UVC_SETTLE_DELAY_S,
         retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
         chronic_low_fill_threshold: int = DEFAULT_CHRONIC_LOW_FILL_THRESHOLD,
-        allow_balena_extrinsics_fallback: bool = True,
     ):
         super().__init__("Realsense")
 
@@ -264,18 +248,14 @@ class RealsenseCam(DriverBase):
         self._pipeline_active = False
         self.depth_scale = DEFAULT_DEPTH_SCALE
 
-        # Calibration & health state.
-        self.extrinsics: ExtrinsicsCalibration | None = None
-        self._extrinsics_mtime_ns: int | None = None
+        # Health tracking state.
         self._consecutive_low_fill_count = 0
-        self._allow_balena_extrinsics_fallback = bool(allow_balena_extrinsics_fallback)
 
         self.controllerConnection = controllerPipe
 
         # Events handled by measure().
         self.events = {
             "CAPTURE": Event(),
-            "TARE_EXTRINSICS": Event(),
         }
 
     def createDataDict(self):
@@ -283,13 +263,6 @@ class RealsenseCam(DriverBase):
             "initialized": Value("i", 0),
             "valid_roi_ratio": Value("d", 0.0),
             "median_depth_m": Value("d", 0.0),
-            "extrinsics_calibrated": Value("i", 0),
-            "tare_status": Value("i", TARE_STATUS_IDLE),
-            "tare_floor_distance_m": Value("d", 0.0),
-            "tare_tilt_deg": Value("d", 0.0),
-            "tare_valid_roi_ratio": Value("d", 0.0),
-            "tare_inlier_ratio": Value("d", 0.0),
-            "tare_plane_rms_mm": Value("d", 0.0),
         }
         return self.data
 
@@ -303,47 +276,6 @@ class RealsenseCam(DriverBase):
 
     def _report_health(self, state: str) -> None:
         set_tag(REALSENSE_HEALTH_TAG_KEY, state)
-
-    def _report_extrinsics_backup(self, calibration: ExtrinsicsCalibration) -> None:
-        set_tag(
-            REALSENSE_EXTRINSICS_BACKUP_TAG_KEY,
-            encode_extrinsics_backup_tag(calibration),
-        )
-
-    def _load_or_refresh_extrinsics(self, *, allow_balena_fallback: bool = False) -> ExtrinsicsCalibration | None:
-        cal_file = extrinsics_path(self.data_dir)
-        try:
-            stat = cal_file.stat()
-            mtime_ns = stat.st_mtime_ns
-        except OSError:
-            mtime_ns = None
-
-        if mtime_ns is not None:
-            if self.extrinsics is not None and self._extrinsics_mtime_ns == mtime_ns:
-                return self.extrinsics
-            loaded = load_extrinsics(cal_file)
-            self.extrinsics = loaded
-            self._extrinsics_mtime_ns = mtime_ns if loaded is not None else None
-            self._set_shared_value("extrinsics_calibrated", 1 if loaded is not None else 0)
-            return loaded
-
-        if allow_balena_fallback and self._allow_balena_extrinsics_fallback:
-            resolved = resolve_extrinsics(
-                self.data_dir,
-                allow_balena_fallback=True,
-            )
-            self.extrinsics = resolved
-            try:
-                self._extrinsics_mtime_ns = cal_file.stat().st_mtime_ns if resolved else None
-            except OSError:
-                self._extrinsics_mtime_ns = None
-            self._set_shared_value("extrinsics_calibrated", 1 if resolved is not None else 0)
-            return resolved
-
-        self.extrinsics = None
-        self._extrinsics_mtime_ns = None
-        self._set_shared_value("extrinsics_calibrated", 0)
-        return None
 
     def _ensure_pipeline_objects(self) -> None:
         if self.realsense_pipeline is None:
@@ -831,7 +763,6 @@ class RealsenseCam(DriverBase):
             "colorImage": self.data_dir / f".tmp_{pid}_color.jpg",
         }
 
-        extrinsics = self._load_or_refresh_extrinsics(allow_balena_fallback=False)
         aligned_depth_raw = self._align_depth_for_2d_preview(
             filtered_frameset, filtered_depth_frame
         )
@@ -866,7 +797,6 @@ class RealsenseCam(DriverBase):
                 min_depth_m=self.min_depth_m,
                 max_depth_m=self.max_depth_m,
                 max_edge_m=self.max_edge_m,
-                extrinsics=extrinsics,
                 bin_radius_m=self.bin_radius_m,
                 xy_bounds_m=self.xy_bounds_m,
             )
@@ -911,22 +841,19 @@ class RealsenseCam(DriverBase):
             self._report_health(STATE_HEALTHY)
             logging.info(
                 "RealSense capture telemetry: valid_roi_ratio=%.3f, median_depth=%s, "
-                "vertices=%d, faces=%d, extrinsics=%s",
+                "vertices=%d, faces=%d",
                 telemetry.valid_roi_ratio,
                 median_str,
                 mesh_stats.vertex_count,
                 mesh_stats.face_count,
-                "calibrated" if mesh_stats.used_extrinsics else "median-fallback",
             )
 
     """
-    Probe the RealSense camera at boot, verify options, load extrinsics, and
-    immediately stop the pipeline so the D401 stays idle between scans.
+    Probe the RealSense camera at boot, verify options, and immediately stop
+    the pipeline so the D401/D405 stays idle between scans.
     """
 
     def initialize(self):
-        self._load_or_refresh_extrinsics(allow_balena_fallback=True)
-
         for attempt in range(1, 3):
             try:
                 self._ensure_pipeline_objects()
@@ -943,12 +870,11 @@ class RealsenseCam(DriverBase):
                 self._configure_sensor_options(profile)
                 self._stop_pipeline_safely()
                 logging.info(
-                    "Successfully initialized RealSense camera (%dx%d@%dfps, depth_scale=%.6f, extrinsics=%s)!",
+                    "Successfully initialized RealSense camera (%dx%d@%dfps, depth_scale=%.6f)!",
                     self.camera_width,
                     self.camera_height,
                     self.framerate,
                     self.depth_scale,
-                    "loaded" if self.extrinsics is not None else "uncalibrated",
                 )
                 self._set_initialized(True)
                 self._report_health(STATE_HEALTHY)
@@ -1017,90 +943,11 @@ class RealsenseCam(DriverBase):
         )
         return {"error": str(last_error) if last_error is not None else "capture failed"}
 
-    def capture_floor_tare(self, *, save: bool = True) -> FloorTareResult:
-        """
-        Execute one 6-frame filtered capture on an empty bin, fit the SE(3)
-        floor plane via RANSAC + SVD, evaluate the 4-metric bare-floor health
-        gate, and (when ``save=True`` and all checks pass) atomically persist
-        ``realsense_extrinsics.json`` and mirror the compact backup tag.
-        """
-        try:
-            self._ensure_pipeline_objects()
-            profile = self._start_pipeline()
-            (
-                _filtered_frameset,
-                _filtered_depth_frame,
-                _color_frame,
-                vertices_hw3,
-                _color_rgb,
-            ) = self._capture_filtered_frameset(profile=profile)
-        finally:
-            self._stop_pipeline_safely()
-
-        result = fit_floor_plane_extrinsics(
-            vertices_hw3,
-            min_depth_m=self.min_depth_m,
-            max_depth_m=self.max_depth_m,
-        )
-
-        self._set_shared_value("tare_floor_distance_m", result.floor_distance_m)
-        self._set_shared_value("tare_tilt_deg", result.tilt_deg)
-        self._set_shared_value("tare_valid_roi_ratio", result.valid_roi_ratio)
-        self._set_shared_value("tare_inlier_ratio", result.inlier_ratio)
-        self._set_shared_value(
-            "tare_plane_rms_mm",
-            result.plane_rms_mm if np.isfinite(result.plane_rms_mm) else -1.0,
-        )
-
-        if result.passed and result.calibration is not None:
-            if save:
-                cal_file = save_extrinsics_atomic(
-                    result.calibration, extrinsics_path(self.data_dir)
-                )
-                self.extrinsics = result.calibration
-                try:
-                    self._extrinsics_mtime_ns = cal_file.stat().st_mtime_ns
-                except OSError:
-                    self._extrinsics_mtime_ns = None
-                self._set_shared_value("extrinsics_calibrated", 1)
-                self._report_extrinsics_backup(result.calibration)
-                logging.info(
-                    "Saved RealSense extrinsic floor calibration to %s "
-                    "(floor_distance_m=%.4f, tilt_deg=%.2f, valid_roi_ratio=%.3f, "
-                    "inlier_ratio=%.3f, plane_rms_mm=%.2f)",
-                    cal_file,
-                    result.floor_distance_m,
-                    result.tilt_deg,
-                    result.valid_roi_ratio,
-                    result.inlier_ratio,
-                    result.plane_rms_mm,
-                )
-            self._set_shared_value("tare_status", TARE_STATUS_SUCCESS)
-        else:
-            self._set_shared_value("tare_status", TARE_STATUS_FAILED_HEALTH)
-            logging.warning(
-                "RealSense extrinsic floor tare FAILED health gate: %s",
-                "; ".join(result.failure_reasons) or "unknown failure",
-            )
-
-        return result
-
     """
-    Check for CAPTURE or explicit TARE_EXTRINSICS events each cycle.
+    Check for CAPTURE events each cycle.
     """
 
     def measure(self) -> None:
-        tare_event = self.getEvent("TARE_EXTRINSICS")
-        if tare_event.is_set():
-            try:
-                self.capture_floor_tare(save=True)
-            except Exception as exc:
-                self._set_shared_value("tare_status", TARE_STATUS_ERROR)
-                logging.error("Unexpected error in RealSense floor tare: %s", exc)
-            finally:
-                self._stop_pipeline_safely()
-                tare_event.clear()
-
         capture_event = self.getEvent("CAPTURE")
         if not capture_event.is_set():
             return

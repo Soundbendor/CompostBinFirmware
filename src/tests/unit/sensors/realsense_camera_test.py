@@ -13,8 +13,6 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from helpers.realsense_geometry import extrinsics_path, load_extrinsics
-
 
 def _load_realsense_module(fake_rs: ModuleType | None = None):
     rs_stub = fake_rs if fake_rs is not None else ModuleType("pyrealsense2")
@@ -236,7 +234,6 @@ def test_initialize_sets_high_accuracy_preset_depth_scale_wb_and_central_ae_roi(
     cam = module.RealsenseCam(
         controllerPipe=Mock(),
         white_balance_kelvin=7000.0,  # Clamped to 6500.0
-        allow_balena_extrinsics_fallback=False,
     )
     cam.data = cam.createDataDict()
     with patch.object(module, "set_tag", side_effect=lambda k, v: recorded.append((k, v))):
@@ -291,7 +288,6 @@ def test_visual_preset_xu_error_does_not_abort_sensor_configuration():
 
     cam = module.RealsenseCam(
         controllerPipe=Mock(),
-        allow_balena_extrinsics_fallback=False,
     )
     cam.data = cam.createDataDict()
     cam.initialize()
@@ -345,7 +341,6 @@ def test_filter_returning_generic_rs_frame_wrapper_unwraps_via_as_frameset(tmp_p
         warmup_frames=0,
         capture_frames=2,
         max_capture_attempts=1,
-        allow_balena_extrinsics_fallback=False,
     )
     cam.testing = True
     cam.data = cam.createDataDict()
@@ -383,7 +378,6 @@ def test_measure_runs_6frame_disparity_chain_before_align_and_writes_atomic_outp
         data_dir=data_dir,
         warmup_frames=4,
         capture_frames=6,
-        allow_balena_extrinsics_fallback=False,
     )
     cam.testing = True
     cam.data = cam.createDataDict()
@@ -462,7 +456,6 @@ def test_atomic_staging_cleans_up_temp_files_when_export_fails_midway(tmp_path, 
         warmup_frames=0,
         capture_frames=1,
         max_capture_attempts=1,
-        allow_balena_extrinsics_fallback=False,
     )
     cam.testing = True
     cam.data = cam.createDataDict()
@@ -513,7 +506,6 @@ def test_measure_recovers_via_hardware_reset_with_uvc_sensor_settle(tmp_path):
         reset_poll_interval_s=0.01,
         reset_uvc_settle_delay_s=0.0,
         retry_backoff_s=0.0,
-        allow_balena_extrinsics_fallback=False,
     )
     cam.testing = True
     cam.data = cam.createDataDict()
@@ -559,7 +551,6 @@ def test_chronic_low_fill_rate_reports_degraded_health_tag_and_recovers(tmp_path
         warmup_frames=0,
         capture_frames=1,
         chronic_low_fill_threshold=3,
-        allow_balena_extrinsics_fallback=False,
     )
     cam.testing = True
     cam.data = cam.createDataDict()
@@ -576,55 +567,6 @@ def test_chronic_low_fill_rate_reports_degraded_health_tag_and_recovers(tmp_path
         cam.measure()
         assert [v for k, v in recorded if k == "REALSENSE_HEALTH"] == ["DEGRADED", "HEALTHY"]
         assert cam.data["valid_roi_ratio"].value == pytest.approx(1.0)
-
-
-def test_tare_extrinsics_event_saves_calibration_and_publishes_backup_tag(tmp_path):
-    frameset = _make_synthetic_frameset(40, 60, depth_raw_value=3050)
-    profile = Mock()
-    profile.get_device.return_value.first_depth_sensor.return_value = None
-    profile.get_device.return_value.query_sensors.return_value = []
-    pipeline = Mock()
-    pipeline.start.return_value = profile
-    pipeline.try_wait_for_frames.return_value = (True, frameset)
-
-    fake_rs = _make_fake_rs([pipeline], [], height=40, width=60, z_m=0.305)
-    module = _load_realsense_module(fake_rs)
-
-    recorded: list[tuple[str, str]] = []
-    pipe = Mock()
-    data_dir = tmp_path / "data"
-    cam = module.RealsenseCam(
-        controllerPipe=pipe,
-        width=60,
-        height=40,
-        data_dir=data_dir,
-        warmup_frames=0,
-        capture_frames=2,
-        allow_balena_extrinsics_fallback=False,
-    )
-    cam.testing = True
-    cam.data = cam.createDataDict()
-    cam.getEvent("TARE_EXTRINSICS").set()
-
-    with patch.object(module, "set_tag", side_effect=lambda k, v: recorded.append((k, v))):
-        cam.measure()
-
-    assert not cam.getEvent("TARE_EXTRINSICS").is_set()
-    # TARE_EXTRINSICS must not pollute the scan controller pipe.
-    pipe.send.assert_not_called()
-    assert cam.data["tare_status"].value == module.TARE_STATUS_SUCCESS
-    assert cam.data["extrinsics_calibrated"].value == 1
-
-    cal_file = extrinsics_path(data_dir)
-    assert cal_file.is_file()
-    loaded = load_extrinsics(cal_file)
-    assert loaded is not None
-    assert loaded.floor_distance_m == pytest.approx(0.305, abs=0.002)
-    backup_values = [v for k, v in recorded if k == "REALSENSE_EXTRINSICS_BACKUP"]
-    assert len(backup_values) == 1
-    assert '"d":0.305' in backup_values[0]
-
-    cam.kill()
 
 
 def test_measure_sends_error_dict_and_reports_unhealthy_when_retries_exhausted():
@@ -652,7 +594,6 @@ def test_measure_sends_error_dict_and_reports_unhealthy_when_retries_exhausted()
         reset_poll_interval_s=0.01,
         reset_uvc_settle_delay_s=0.0,
         retry_backoff_s=0.0,
-        allow_balena_extrinsics_fallback=False,
     )
     cam.testing = True
     cam.data = cam.createDataDict()
