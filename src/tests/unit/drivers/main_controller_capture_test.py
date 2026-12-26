@@ -52,6 +52,11 @@ class FakeManager:
                     "weight_delta": Value("d", 0.0),
                 }
             },
+            "BluetoothDriver": {
+                "data": {
+                    "muted": Value("i", 0),
+                }
+            },
         }
 
     def getData(self):  # noqa: N802
@@ -389,3 +394,62 @@ def test_wait_for_settled_weight_short_circuits_when_load_cell_unhealthy():
 
     assert weight == 142.5
     assert sleeps == []
+
+
+def test_clamp_baseline_weight_preserves_minor_zero_drift_and_clamps_missing_liner():
+    module = _load_main_controller_module()
+
+    assert module._clamp_baseline_weight(265.0) == 265.0
+    assert module._clamp_baseline_weight(0.0) == 0.0
+    assert module._clamp_baseline_weight(-9.2) == -9.2
+    assert module._clamp_baseline_weight(-50.0) == -50.0
+    assert module._clamp_baseline_weight(-50.1) == 0.0
+    assert module._clamp_baseline_weight(-342.75) == 0.0
+
+
+def test_handle_callbacks_clamps_missing_liner_baseline_before_next_deposit():
+    module = _load_main_controller_module()
+    controller, sound_queue, realsense_child, mlx_child = _build_controller(
+        module, auto_ack_camera_ready=True
+    )
+    controller.is_initialized = True
+    controller.isMuted = False
+    controller.startingWeight = 394.73
+    controller.manager._data["NAU7802"]["data"]["settled"] = Value("i", 1)
+    controller.manager._data["NAU7802"]["data"]["weight_stddev"] = Value("d", 0.5)
+
+    media_packet = {
+        "topologyMap": "../data/depth.ply",
+        "depthImage": "../data/depth.jpg",
+        "colorImage": "../data/color.jpg",
+    }
+
+    # Scan 1: inner bucket/liner removed (-342.75 g) and lid closed.
+    controller.manager._data["NAU7802"]["data"]["weight"].value = -342.75
+    controller.manager.setEvent("LidSwitch.LID_CLOSED")
+    sound_queue.put({"audio": np.zeros(0, dtype=np.float32), "sample_rate": 16000})
+    realsense_child.send(dict(media_packet))
+    mlx_child.send({"heatmapImage": "../data/heat.jpg"})
+
+    with patch.object(module.time, "sleep"):
+        controller.handleCallbacks()
+
+    _, _, first_payload, _ = controller.publisherQueue.get(timeout=1.0)
+    assert first_payload["NAU7802"]["data"]["weight"] == -342.75
+    assert first_payload["NAU7802"]["data"]["weight_delta"] == -342.75 - 394.73
+    assert controller.startingWeight == 0.0
+
+    # Scan 2: inner bucket/liner reinstalled + 265.06 g deposit added before lid close.
+    controller.manager._data["NAU7802"]["data"]["weight"].value = 265.06
+    controller.manager.setEvent("LidSwitch.LID_CLOSED")
+    sound_queue.put({"audio": np.zeros(0, dtype=np.float32), "sample_rate": 16000})
+    realsense_child.send(dict(media_packet))
+    mlx_child.send({"heatmapImage": "../data/heat.jpg"})
+
+    with patch.object(module.time, "sleep"):
+        controller.handleCallbacks()
+
+    _, _, second_payload, _ = controller.publisherQueue.get(timeout=1.0)
+    assert second_payload["NAU7802"]["data"]["weight"] == 265.06
+    assert second_payload["NAU7802"]["data"]["weight_delta"] == 265.06
+    assert controller.startingWeight == 265.06

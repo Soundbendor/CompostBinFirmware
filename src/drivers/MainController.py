@@ -38,6 +38,7 @@ LOAD_CELL_SETTLE_TIMEOUT_SECONDS = 8.0
 LOAD_CELL_MIN_SETTLE_WAIT_SECONDS = 2.0
 LOAD_CELL_SETTLE_POLL_SECONDS = 0.1
 LOAD_CELL_LEGACY_DEBOUNCE_SECONDS = 6
+LINER_REMOVED_BASELINE_THRESHOLD_GRAMS = -50.0
 REQUIRED_REALSENSE_KEYS = frozenset({"topologyMap", "depthImage", "colorImage"})
 REQUIRED_MLX_KEYS = frozenset({"heatmapImage"})
 
@@ -68,6 +69,36 @@ def _validate_capture_result(result: object, required_keys: frozenset[str]) -> s
     if invalid:
         return f"invalid file paths for keys: {', '.join(invalid)}"
     return None
+
+
+def _clamp_baseline_weight(
+    weight_g: float,
+    *,
+    liner_removed_threshold_g: float = LINER_REMOVED_BASELINE_THRESHOLD_GRAMS,
+) -> float:
+    """Clamp missing-liner negative weights to 0.0 g for future delta baselines.
+
+    Preserves small negative readings within ``[liner_removed_threshold_g, 0.0)``
+    so normal empty-bin zero drift cancels out across consecutive scans, while
+    preventing a lid closure with the removable inner bucket/liner removed from
+    inflating the next deposit's ``weight_delta``.
+
+    Args:
+        weight_g: Settled scale reading in grams relative to the tared bin+liner zero.
+        liner_removed_threshold_g: Negative gram threshold below which the inner
+            liner/bucket is treated as removed.
+
+    Returns:
+        ``0.0`` when ``weight_g < liner_removed_threshold_g``, otherwise ``weight_g``.
+    """
+    if weight_g < liner_removed_threshold_g:
+        logging.info(
+            "Clamping negative baseline weight %.2f g (< %.1f g; liner likely removed) to 0.0 g",
+            weight_g,
+            liner_removed_threshold_g,
+        )
+        return 0.0
+    return weight_g
 
 
 class MainController:
@@ -148,7 +179,7 @@ class MainController:
         # Snapshot initial bin weight without boot-taring so existing compost mass is preserved.
         initial_weight = self._snapshotWeight()
         self.initialWeight = initial_weight
-        self.startingWeight = initial_weight
+        self.startingWeight = _clamp_baseline_weight(initial_weight)
         self._lastCapturedWeight = initial_weight
         self.is_initialized = True
 
@@ -207,7 +238,7 @@ class MainController:
             time.sleep(0.25)
             captured = self.collectData()
             if captured:
-                self.startingWeight = self._lastCapturedWeight
+                self.startingWeight = _clamp_baseline_weight(self._lastCapturedWeight)
             self.manager.clearEvent("LidSwitch.LID_CLOSED")
 
         # If at any point we have lost our WiFi connection we want to tell the user that
