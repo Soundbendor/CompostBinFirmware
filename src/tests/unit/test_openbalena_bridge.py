@@ -74,7 +74,6 @@ class SerialBridgeTests(unittest.TestCase):
 
     def test_main_controller_init_publishes_rpi_serial_once(self):
         module = _load_main_controller_module()
-        fake_reporter = Mock()
 
         fake_manager = MagicMock()
         fake_manager.allProcsInitialized = True
@@ -112,27 +111,18 @@ class SerialBridgeTests(unittest.TestCase):
                     patch.object(
                         module, "read_cpu_serial", return_value="10000000abcdef01"
                     ),
-                    patch.object(
-                        module.BalenaTagReporter,
-                        "from_environment",
-                        return_value=fake_reporter,
-                    ) as from_env,
+                    patch.object(module, "set_tag") as mock_set_tag,
                 ):
                     cal_cls.return_value.get.return_value = 1.0
                     wifi_cls.return_value.checkConnection.return_value = {
                         "internet_access": True
                     }
 
-                    controller = module.MainController()
+                    module.MainController()
             finally:
                 os.chdir(prev_cwd)
 
-        from_env.assert_called_once_with(
-            tag_key=SERIAL_TAG_KEY,
-            warn_on_missing=False,
-        )
-        fake_reporter.set_state.assert_called_once_with("10000000abcdef01")
-        self.assertIs(controller.serial_reporter, fake_reporter)
+        mock_set_tag.assert_called_once_with(SERIAL_TAG_KEY, "10000000abcdef01")
 
     def test_publish_serial_tag_skips_empty_and_placeholder_serials(self):
         module = _load_main_controller_module()
@@ -148,84 +138,24 @@ class SerialBridgeTests(unittest.TestCase):
         ):
             with self.subTest(serial=invalid):
                 controller = module.MainController.__new__(module.MainController)
-                controller.serial_reporter = None
 
                 with (
                     patch.object(controller, "_readSerial", return_value=invalid),
-                    patch.object(module.BalenaTagReporter, "from_environment") as from_env,
+                    patch.object(module, "set_tag") as mock_set_tag,
                 ):
                     controller._publishSerialTag()
 
-                from_env.assert_not_called()
-                self.assertIsNone(controller.serial_reporter)
+                mock_set_tag.assert_not_called()
 
-    def test_publish_serial_tag_degrades_cleanly_when_balena_env_missing(self):
+    def test_kill_shuts_down_manager(self):
         module = _load_main_controller_module()
         controller = module.MainController.__new__(module.MainController)
-        controller.serial_reporter = None
-
-        with (
-            patch.object(controller, "_readSerial", return_value="10000000abcdef01"),
-            patch.object(
-                module.BalenaTagReporter, "from_environment", return_value=None
-            ) as from_env,
-        ):
-            controller._publishSerialTag()
-
-        from_env.assert_called_once_with(
-            tag_key=SERIAL_TAG_KEY,
-            warn_on_missing=False,
-        )
-        self.assertIsNone(controller.serial_reporter)
-
-    def test_publish_serial_tag_catches_unexpected_set_state_errors(self):
-        module = _load_main_controller_module()
-        controller = module.MainController.__new__(module.MainController)
-        controller.serial_reporter = None
-        failing_reporter = Mock()
-        failing_reporter.set_state.side_effect = RuntimeError("unexpected failure")
-
-        with (
-            patch.object(controller, "_readSerial", return_value="10000000abcdef01"),
-            patch.object(
-                module.BalenaTagReporter,
-                "from_environment",
-                return_value=failing_reporter,
-            ),
-            self.assertLogs(level="ERROR"),
-        ):
-            controller._publishSerialTag()
-
-        failing_reporter.set_state.assert_called_once_with("10000000abcdef01")
-        self.assertIs(controller.serial_reporter, failing_reporter)
-
-    def test_kill_closes_serial_reporter_cleanly_even_on_error(self):
-        module = _load_main_controller_module()
-        controller = module.MainController.__new__(module.MainController)
-        reporter = Mock()
         manager = Mock()
-        controller.serial_reporter = reporter
         controller.manager = manager
 
         controller.kill()
 
-        reporter.close.assert_called_once_with()
-        self.assertIsNone(controller.serial_reporter)
         manager.kill.assert_called_once_with()
-
-        # Verify close exceptions never propagate or block manager.kill().
-        failing_reporter = Mock()
-        failing_reporter.close.side_effect = RuntimeError("join failed")
-        manager2 = Mock()
-        controller.serial_reporter = failing_reporter
-        controller.manager = manager2
-
-        with self.assertLogs(level="ERROR"):
-            controller.kill()
-
-        failing_reporter.close.assert_called_once_with()
-        self.assertIsNone(controller.serial_reporter)
-        manager2.kill.assert_called_once_with()
 
 
 class ScanPayloadBalenaUuidTests(unittest.TestCase):

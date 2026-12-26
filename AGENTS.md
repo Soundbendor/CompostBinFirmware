@@ -33,7 +33,8 @@ Do not run hardware scripts, publish an image, mutate Balena, change production 
 - `VAD_MODEL_PATH` — packaged Silero VAD ONNX directory (`/firmware/models/silero-vad`) used by `AudioTranscriber` and live capture endpointing.
 - `ASR_CPU_THREADS` — ONNX Runtime intra-op threads for transcription (defaults to `3`; `WHISPER_CPU_THREADS` retained as a deprecated fallback). See [ADR 0003](docs/adr/0003-parakeet-tdt-onnx-asr.md) before changing it.
 - `AUDIO_CHANNELS`, `AUDIO_INPUT_DEVICE_INDEX`, `AUDIO_LIVE_VAD`, `AUDIO_MAX_RECORD_SECONDS` — optional microphone capture overrides (default mono with stereo fallback, auto USB device discovery, live Silero VAD enabled, 8 s max cap).
-- `BALENA_API_URL`, `BALENA_API_KEY`, `BALENA_DEVICE_UUID` — fleet-injected configuration for the `BME688_CALIBRATED_STATE` and `BME688_IAQ_ACCURACY` device tags. `BALENA_API_KEY` is a secret. When any of the three is absent the firmware logs one warning and continues with reporting disabled.
+- `REALSENSE_WIDTH`, `REALSENSE_HEIGHT`, `REALSENSE_WHITE_BALANCE_KELVIN`, `REALSENSE_EXPOSURE_US`, `REALSENSE_GAIN`, `REALSENSE_BIN_RADIUS_M`, `REALSENSE_XY_BOUNDS_M` — optional RealSense D401 stream geometry (`848x480` default), manual WB (`4600 K`), exposure/gain, and opt-in XY wall masking overrides.
+- `BALENA_API_URL`, `BALENA_API_KEY`, `BALENA_DEVICE_UUID` — fleet-injected configuration for the `BME688_CALIBRATED_STATE`, `BME688_IAQ_ACCURACY`, and `REALSENSE_HEALTH` device tags. `BALENA_API_KEY` is a secret. When any of the three is absent the firmware logs one warning and continues with reporting disabled.
 
 ## Repository boundaries
 

@@ -19,7 +19,7 @@ Constraints that shaped the decision:
 
 ## Decision
 
-The BME688 driver publishes `BME688_CALIBRATED_STATE` through a small reporter that owns one worker thread, and during burn-in/calibration also publishes `BME688_IAQ_ACCURACY` (`"0"`–`"3"`) through a second `BalenaTagReporter` instance with a 60-second coalesce window (`ACCURACY_MIN_INTERVAL_SECONDS = 60.0`) after the immediate initial write. Once the device is `CALIBRATED` (on startup or after calibration finishes) or if initialization fails, the driver calls `clear_state(retire=True)` to remove `BME688_IAQ_ACCURACY` immediately and terminate the accuracy worker thread so calibrated bins perform zero accuracy polling or API calls.
+The BME688 driver publishes `BME688_CALIBRATED_STATE` through a small reporter that spawns an on-demand worker thread and exits automatically when idle, and during burn-in/calibration also publishes `BME688_IAQ_ACCURACY` (`"0"`–`"3"`) through a second `BalenaTagReporter` instance with a 60-second coalesce window (`ACCURACY_MIN_INTERVAL_SECONDS = 60.0`) after the immediate initial write. Once the device is `CALIBRATED` (on startup or after calibration finishes) or if initialization fails, the driver calls `clear_state()` to remove `BME688_IAQ_ACCURACY` immediately and let the worker exit cleanly once settled so calibrated bins perform zero accuracy polling or API calls and keep no idle reporter threads alive.
 
 | Condition | Tag value |
 | --- | --- |
@@ -62,3 +62,7 @@ This adds one device-metadata contract. Bluetooth UUIDs, characteristic payloads
 Before deployment, verify the pinned SDK against the installed openBalena API version and validate on one authorized device. Deploy the updated image and the service label together.
 
 Rollback restores the previous image and manifest. Calibration files stay readable across the change. The last reported tag remains in openBalena until it is explicitly updated or removed, so treat any tag on a rolled-back device as stale.
+
+## Amendment — Direct Pine v7 REST and Stateless Module API
+
+`balena-sdk==17.3.0`, `_TimedRequestsProxy`, and per-driver `BalenaTagReporter` instances were superseded by four stateless module functions in `src/drivers/BalenaTagReporter.py` (`set_tag`, `clear_tag`, `write_tag`, `read_tag`) over already-installed `httpx` targeting openBalena Pine v7 REST (with `409` and `400` unique-constraint fallback to `PATCH`, and cached numeric device ID lookup). Background writes coalesce per key on a single lazy per-PID daemon thread with bounded retries (`5 s`, `15 s`, `45 s`, `120 s`, `300 s`) that closes its `httpx.Client` between attempts and exits when idle, so callers hold no reporter state or shutdown hooks. Missing configuration logs once per process and turns calls into no-ops.

@@ -126,6 +126,7 @@ Keep the new coordination layer under **~250 lines of standard Python + `AnyIO`*
 
 ---
 
+
 ## 5. Phased Implementation Roadmap
 
 > [!TIP]

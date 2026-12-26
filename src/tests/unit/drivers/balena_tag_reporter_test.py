@@ -1,131 +1,59 @@
-"""
-Unit tests for the openBalena device-tag reporter.
+"""Unit tests for the stateless openBalena Pine v7 device-tag module.
 
-The balena SDK is replaced by a recording fake, so no test contacts openBalena
-and every identifier is synthetic.
+All HTTP traffic is intercepted by ``httpx.MockTransport``, so no test
+contacts a live openBalena server and every identifier is synthetic.
 """
 
+from __future__ import annotations
+
+import json
 import threading
 import time
 
+import httpx
 import pytest
 
+import drivers.BalenaTagReporter as module
 from drivers.BalenaTagReporter import (
-    ACCURACY_MIN_INTERVAL_SECONDS,
     ACCURACY_TAG_KEY,
     API_KEY_VARIABLE,
     API_URL_VARIABLE,
     DEVICE_UUID_VARIABLE,
-    RETRY_MAX_DELAY_SECONDS,
-    RETRY_INITIAL_DELAY_SECONDS,
-    SDK_TIMEOUT_SECONDS,
+    HTTP_TIMEOUT_SECONDS,
+    REALSENSE_HEALTH_TAG_KEY,
     SERIAL_TAG_KEY,
     STATE_CALIBRATED,
     STATE_CALIBRATING,
+    STATE_HEALTHY,
     STATE_UNHEALTHY,
     TAG_KEY,
-    BalenaTagReporter,
-    _TimedRequestsProxy,
-    _balena_host_from_api_url,
-    _default_client_factory,
-    next_retry_delay,
+    _TagWorker,
+    _pine_base_url,
+    clear_tag,
+    read_tag,
+    set_tag,
+    write_tag,
 )
 
 DEVICE_UUID = "fixture-device-uuid"
+DEVICE_ID = 42
 API_URL = "https://api.example.invalid"
+BASE_URL = "https://api.example.invalid/v7"
+VALID_ENV = {
+    API_URL_VARIABLE: API_URL,
+    API_KEY_VARIABLE: "fixture-api-key",
+    DEVICE_UUID_VARIABLE: DEVICE_UUID,
+}
 
 
-class FrozenClock:
-    """
-    Monotonic clock that never advances, so the throttle window stays open and
-    every retry deadline has already passed.
-    """
-
-    def __init__(self, now=1_000.0):
-        self.now = now
-
-    def __call__(self):
-        return self.now
+@pytest.fixture(autouse=True)
+def reset_reporter_state():
+    module._reset_for_tests()
+    yield
+    module._reset_for_tests()
 
 
-class AdvancingClock:
-    """
-    Monotonic clock that jumps past any pending retry deadline on every reading,
-    so retry loops resolve without real waiting.
-    """
-
-    def __init__(self, step=10_000.0, now=1_000.0):
-        self.now = now
-        self._step = step
-
-    def __call__(self):
-        now = self.now
-        self.now += self._step
-        return now
-
-
-class FakeTagResource:
-    def __init__(self, calls, failures, hold, entered, removals=None):
-        self._calls = calls
-        self._failures = failures
-        self._hold = hold
-        self._entered = entered
-        self._removals = [] if removals is None else removals
-
-    def set(self, device_uuid, tag_key, value):
-        """Records every attempt, including the ones that fail."""
-        self._entered.set()
-        if self._hold is not None:
-            self._hold.wait(5.0)
-        self._calls.append((device_uuid, tag_key, value))
-        if self._failures:
-            raise self._failures.pop(0)
-
-    def remove(self, device_uuid, tag_key):
-        """Records every removal attempt, including the ones that fail."""
-        self._entered.set()
-        if self._hold is not None:
-            self._hold.wait(5.0)
-        self._removals.append((device_uuid, tag_key))
-        if self._failures:
-            raise self._failures.pop(0)
-
-
-class FakeDevice:
-    def __init__(self, tags):
-        self.tags = tags
-
-
-class FakeModels:
-    def __init__(self, device):
-        self.device = device
-
-
-class FakeClient:
-    """
-    Imitates balena.Balena. ``failures`` and ``hold`` are shared with the fake
-    tag resource so tests can force retries and in-flight requests.
-    """
-
-    def __init__(self, calls, failures=None, hold=None, entered=None, removals=None):
-        failures = [] if failures is None else failures
-        entered = threading.Event() if entered is None else entered
-        self.entered = entered
-        self.models = FakeModels(
-            FakeDevice(FakeTagResource(calls, failures, hold, entered, removals))
-        )
-
-
-def make_reporter(client_factory, clock=None):
-    return BalenaTagReporter(
-        tag_key=TAG_KEY,
-        device_uuid=DEVICE_UUID,
-        client_factory=client_factory,
-        clock=clock or AdvancingClock(),
-    )
-
-
-def wait_for(predicate, timeout=5.0):
+def wait_for(predicate, timeout: float = 5.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -134,22 +62,109 @@ def wait_for(predicate, timeout=5.0):
     return False
 
 
-@pytest.fixture(name="calls")
-def calls_fixture():
-    return []
+class FakePineServer:
+    """In-memory openBalena Pine v7 responder for ``httpx.MockTransport``."""
+
+    def __init__(
+        self,
+        *,
+        initial_tags: dict[str, str] | None = None,
+        failures: list[Exception | httpx.Response] | None = None,
+        hold: threading.Event | None = None,
+        entered: threading.Event | None = None,
+        fail_on_write=None,
+        conflict_status: int = 409,
+    ) -> None:
+        self.tags = dict(initial_tags or {})
+        self.failures = list(failures or [])
+        self.hold = hold
+        self.entered = entered
+        self.fail_on_write = fail_on_write
+        self.conflict_status = conflict_status
+        self.device_lookups = 0
+        self.writes: list[tuple[str, str, str | None]] = []
+        self.clients: list[httpx.Client] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/device"):
+            self.device_lookups += 1
+            return httpx.Response(200, json={"d": [{"id": DEVICE_ID}]})
+
+        if request.url.path.endswith("/device_tag"):
+            if request.method == "GET":
+                if self.failures:
+                    failure = self.failures.pop(0)
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return failure
+                filt = request.url.params.get("$filter", "")
+                for key, value in self.tags.items():
+                    if f"tag_key eq '{key}'" in filt:
+                        return httpx.Response(200, json={"d": [{"value": value}]})
+                return httpx.Response(200, json={"d": []})
+
+            if self.entered is not None:
+                self.entered.set()
+            if self.hold is not None:
+                self.hold.wait(5.0)
+
+            if request.method == "POST":
+                body = json.loads(request.content)
+                key, value = body["tag_key"], body["value"]
+                self.writes.append(("POST", key, value))
+                if self.fail_on_write is not None:
+                    err = self.fail_on_write(key, value)
+                    if err is not None:
+                        raise err
+                if self.failures:
+                    failure = self.failures.pop(0)
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return failure
+                if key in self.tags:
+                    return httpx.Response(
+                        self.conflict_status,
+                        text="Unique key constraint violated",
+                    )
+                self.tags[key] = value
+                return httpx.Response(201, json={"id": 1, **body})
+
+            if request.method == "PATCH":
+                filt = request.url.params.get("$filter", "")
+                key = filt.split("tag_key eq '", 1)[1].split("'", 1)[0]
+                value = json.loads(request.content)["value"]
+                self.writes.append(("PATCH", key, value))
+                self.tags[key] = value
+                return httpx.Response(200, text="OK")
+
+            if request.method == "DELETE":
+                filt = request.url.params.get("$filter", "")
+                key = filt.split("tag_key eq '", 1)[1].split("'", 1)[0]
+                self.writes.append(("DELETE", key, None))
+                if self.failures:
+                    failure = self.failures.pop(0)
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return failure
+                self.tags.pop(key, None)
+                return httpx.Response(200, text="OK")
+
+        return httpx.Response(404)
+
+    def client_factory(self) -> httpx.Client:
+        client = httpx.Client(transport=httpx.MockTransport(self.handler))
+        self.clients.append(client)
+        return client
 
 
-def test_tag_key_matches_the_documented_contract():
+def test_tag_key_contracts():
     assert TAG_KEY == "BME688_CALIBRATED_STATE"
-
-
-def test_serial_tag_key_matches_the_documented_contract():
+    assert ACCURACY_TAG_KEY == "BME688_IAQ_ACCURACY"
     assert SERIAL_TAG_KEY == "RPI_SERIAL"
+    assert REALSENSE_HEALTH_TAG_KEY == "REALSENSE_HEALTH"
 
 
-def test_api_url_is_reduced_to_a_balena_host():
-    # The SDK builds its endpoint as https://api.<balena_host>/, so both the
-    # full API address and the bare host must configure the same host.
+def test_pine_base_url_normalization():
     for api_url in (
         "https://api.example.invalid",
         "https://api.example.invalid/",
@@ -157,507 +172,209 @@ def test_api_url_is_reduced_to_a_balena_host():
         "api.example.invalid",
         "example.invalid",
     ):
-        assert _balena_host_from_api_url(api_url) == "example.invalid"
+        assert _pine_base_url(api_url) == "https://api.example.invalid/v7"
 
-    assert _balena_host_from_api_url("https://api.example.invalid:8443") == (
-        "example.invalid:8443"
+    assert _pine_base_url("https://api.example.invalid:8443") == (
+        "https://api.example.invalid:8443/v7"
     )
-    assert _balena_host_from_api_url("https://other.example.invalid") == (
-        "other.example.invalid"
+    assert _pine_base_url("https://other.example.invalid") == (
+        "https://api.other.example.invalid/v7"
     )
+    for invalid in ("", "   ", "https://", "https://api."):
+        assert _pine_base_url(invalid) is None
 
 
-@pytest.mark.parametrize("api_url", ["", "   ", "https://", "https://api."])
-def test_unusable_api_urls_yield_no_host(api_url):
-    assert _balena_host_from_api_url(api_url) is None
-
-
-def test_set_state_publishes_the_exact_tag_contract(calls):
-    reporter = make_reporter(lambda: FakeClient(calls))
+def test_default_client_factory_enforces_tls_timeout_and_bearer_auth():
+    client = module._default_client_factory("fixture-api-key")
     try:
-        assert reporter.set_state(STATE_CALIBRATED) is True
-        assert wait_for(lambda: len(calls) == 1)
+        assert client.timeout.connect == HTTP_TIMEOUT_SECONDS
+        assert client.headers["Authorization"] == "Bearer fixture-api-key"
     finally:
-        reporter.close()
+        client.close()
 
-    assert calls == [(DEVICE_UUID, TAG_KEY, STATE_CALIBRATED)]
 
-
-def test_acknowledged_duplicates_are_suppressed(calls):
-    reporter = make_reporter(lambda: FakeClient(calls))
-    try:
-        reporter.set_state(STATE_CALIBRATED)
-        assert wait_for(lambda: len(calls) == 1)
-        assert wait_for(lambda: reporter.acknowledged_state == STATE_CALIBRATED)
-
-        assert reporter.set_state(STATE_CALIBRATED) is False
-        time.sleep(0.1)
-        assert len(calls) == 1
-    finally:
-        reporter.close()
-
-
-def test_state_is_republished_on_every_process_start(calls):
-    for _ in range(2):
-        published = len(calls)
-        reporter = make_reporter(lambda: FakeClient(calls))
-        try:
-            reporter.set_state(STATE_CALIBRATED)
-            assert wait_for(lambda: len(calls) == published + 1)
-        finally:
-            reporter.close()
-
-    assert [value for _, _, value in calls] == [
-        STATE_CALIBRATED,
-        STATE_CALIBRATED,
-    ]
-
-
-def test_a_newer_state_replaces_a_pending_older_state(calls):
-    hold = threading.Event()
-    entered = threading.Event()
-    reporter = make_reporter(lambda: FakeClient(calls, hold=hold, entered=entered))
-    try:
-        reporter.set_state(STATE_CALIBRATING)
-        assert entered.wait(5.0)
-
-        # CALIBRATED only becomes pending; UNHEALTHY supersedes it before the
-        # worker picks it up.
-        reporter.set_state(STATE_CALIBRATED)
-        assert reporter.set_state(STATE_UNHEALTHY) is True
-
-        hold.set()
-        assert wait_for(lambda: len(calls) == 2)
-    finally:
-        hold.set()
-        reporter.close()
-
-    assert [value for _, _, value in calls] == [STATE_CALIBRATING, STATE_UNHEALTHY]
-
-
-def test_an_older_in_flight_response_does_not_discard_a_newer_update(calls):
-    hold = threading.Event()
-    entered = threading.Event()
-    reporter = make_reporter(lambda: FakeClient(calls, hold=hold, entered=entered))
-    try:
-        reporter.set_state(STATE_CALIBRATING)
-        assert entered.wait(5.0)
-        reporter.set_state(STATE_UNHEALTHY)
-
-        hold.set()
-        assert wait_for(lambda: len(calls) == 2)
-        assert wait_for(lambda: reporter.acknowledged_state == STATE_UNHEALTHY)
-
-        # CALIBRATING was never acknowledged in this process, so it is not
-        # suppressed even though openBalena saw it first.
-        assert reporter.set_state(STATE_CALIBRATING) is True
-    finally:
-        hold.set()
-        reporter.close()
-
-    assert [value for _, _, value in calls][:2] == [STATE_CALIBRATING, STATE_UNHEALTHY]
-
-
-def test_reverting_to_acknowledged_state_while_new_state_is_in_flight(calls):
-    hold = threading.Event()
-    hold.set()
-    entered = threading.Event()
-    reporter = make_reporter(lambda: FakeClient(calls, hold=hold, entered=entered))
-    try:
-        assert reporter.set_state(STATE_CALIBRATED) is True
-        assert wait_for(lambda: reporter.acknowledged_state == STATE_CALIBRATED)
-
-        # Hold the next publish so CALIBRATING stays in flight while CALIBRATED arrives.
-        hold.clear()
-        entered.clear()
-        assert reporter.set_state(STATE_CALIBRATING) is True
-        assert entered.wait(5.0)
-
-        assert reporter.set_state(STATE_CALIBRATED) is True
-
-        hold.set()
-        assert wait_for(lambda: len(calls) == 3)
-        assert wait_for(lambda: reporter.acknowledged_state == STATE_CALIBRATED)
-    finally:
-        hold.set()
-        reporter.close()
-
-    assert [value for _, _, value in calls] == [
-        STATE_CALIBRATED,
-        STATE_CALIBRATING,
-        STATE_CALIBRATED,
-    ]
-
-
-def test_reverting_to_acknowledged_state_during_retry_backoff(calls):
-    failed_calibrating = threading.Event()
-
-    class RetryingTagResource:
-        def set(self, device_uuid, tag_key, value):
-            calls.append((device_uuid, tag_key, value))
-            if value == STATE_CALIBRATING and not failed_calibrating.is_set():
-                failed_calibrating.set()
-                raise RuntimeError("offline")
-
-    client = FakeModels(FakeDevice(RetryingTagResource()))
-    wrapper = type("Client", (), {"models": client})()
-    # Real monotonic clock ensures CALIBRATING enters a 5s retry wait rather than spinning.
-    reporter = BalenaTagReporter(
-        tag_key=TAG_KEY,
-        device_uuid=DEVICE_UUID,
-        client_factory=lambda: wrapper,
-    )
-    try:
-        assert reporter.set_state(STATE_UNHEALTHY) is True
-        assert wait_for(lambda: reporter.acknowledged_state == STATE_UNHEALTHY)
-
-        assert reporter.set_state(STATE_CALIBRATING) is True
-        assert failed_calibrating.wait(5.0)
-        assert wait_for(lambda: reporter._last_failure_log is not None)
-
-        # Reverting to UNHEALTHY must not be suppressed by acknowledged_state == UNHEALTHY.
-        assert reporter.set_state(STATE_UNHEALTHY) is True
-        assert wait_for(lambda: len(calls) == 3)
-        assert wait_for(lambda: reporter.acknowledged_state == STATE_UNHEALTHY)
-    finally:
-        reporter.close()
-
-    assert [value for _, _, value in calls] == [
-        STATE_UNHEALTHY,
-        STATE_CALIBRATING,
-        STATE_UNHEALTHY,
-    ]
-
-
-def test_in_flight_duplicate_is_suppressed(calls):
-    hold = threading.Event()
-    entered = threading.Event()
-    reporter = make_reporter(lambda: FakeClient(calls, hold=hold, entered=entered))
-    try:
-        assert reporter.set_state(STATE_CALIBRATING) is True
-        assert entered.wait(5.0)
-
-        assert reporter.set_state(STATE_CALIBRATING) is False
-
-        hold.set()
-        assert wait_for(lambda: reporter.acknowledged_state == STATE_CALIBRATING)
-        time.sleep(0.05)
-    finally:
-        hold.set()
-        reporter.close()
-
-    assert [value for _, _, value in calls] == [STATE_CALIBRATING]
-
-
-def test_failures_are_retried_until_acknowledged(calls):
-    failures = [RuntimeError("first"), RuntimeError("second")]
-    reporter = make_reporter(lambda: FakeClient(calls, failures=failures))
-    try:
-        reporter.set_state(STATE_CALIBRATED)
-        assert wait_for(lambda: len(calls) == 3)
-        assert wait_for(lambda: reporter.acknowledged_state == STATE_CALIBRATED)
-    finally:
-        reporter.close()
-
-    assert [value for _, _, value in calls] == [STATE_CALIBRATED] * 3
-
-
-def test_retry_backoff_doubles_to_the_documented_maximum():
-    delay = RETRY_INITIAL_DELAY_SECONDS
-    observed = []
-    for _ in range(10):
-        observed.append(delay)
-        delay = next_retry_delay(delay)
-
-    assert observed[:3] == [5.0, 10.0, 20.0]
-    assert observed[-1] == RETRY_MAX_DELAY_SECONDS
-
-
-def test_backoff_is_abandoned_when_a_newer_state_arrives(calls):
-    failures = [RuntimeError] * 100
-    reporter = make_reporter(lambda: FakeClient(calls, failures=failures))
-    try:
-        reporter.set_state(STATE_CALIBRATING)
-        assert wait_for(lambda: reporter._last_failure_log is not None)
-        stale_sequence = reporter._sequence - 1
-        assert reporter._wait_before_retry(5.0, stale_sequence) is None
-    finally:
-        reporter.close()
-
-
-def test_failure_logs_are_throttled(calls, caplog):
-    failures = [RuntimeError] * 50
-    reporter = make_reporter(lambda: FakeClient(calls, failures=failures), FrozenClock())
-    try:
-        with caplog.at_level("WARNING"):
-            reporter.set_state(STATE_UNHEALTHY)
-            assert wait_for(lambda: reporter._last_failure_log is not None)
-            time.sleep(0.2)
-    finally:
-        reporter.close()
-
-    warnings = [
-        record for record in caplog.records if "Reporting Balena device tag" in record.message
-    ]
-    assert len(warnings) == 1
-
-
-def test_failure_logs_omit_credentials_and_request_details(calls, caplog):
-    failures = [RuntimeError("token=fixture-secret url=https://api.example.invalid")]
-    reporter = make_reporter(lambda: FakeClient(calls, failures=failures), FrozenClock())
-    try:
-        with caplog.at_level("WARNING"):
-            reporter.set_state(STATE_UNHEALTHY)
-            assert wait_for(lambda: reporter._last_failure_log is not None)
-    finally:
-        reporter.close()
-
-    text = "\n".join(record.message for record in caplog.records)
-    assert "fixture-secret" not in text
-    assert "RuntimeError" in text
-
-
-def test_from_environment_builds_the_sdk_client(calls):
-    built = []
-
-    def client_factory():
-        built.append(True)
-        return FakeClient(calls)
-
-    reporter = BalenaTagReporter.from_environment(
-        environ={
-            API_URL_VARIABLE: API_URL,
-            API_KEY_VARIABLE: "fixture-api-key",
-            DEVICE_UUID_VARIABLE: DEVICE_UUID,
-        },
-        client_factory=client_factory,
-    )
-    try:
-        assert reporter is not None
-        assert reporter.tag_key == TAG_KEY
-        reporter.set_state(STATE_CALIBRATED)
-        assert wait_for(lambda: bool(built))
-        assert wait_for(lambda: len(calls) == 1)
-    finally:
-        reporter.close()
-
-    assert calls == [(DEVICE_UUID, TAG_KEY, STATE_CALIBRATED)]
-
-
-def test_from_environment_is_disabled_and_warns_once_without_credentials(caplog):
-    with caplog.at_level("WARNING"):
-        reporter = BalenaTagReporter.from_environment(environ={})
-
-    assert reporter is None
-    warnings = [
-        record
-        for record in caplog.records
-        if "device-tag reporting is disabled" in record.message
-    ]
-    assert len(warnings) == 1
-    for name in (API_URL_VARIABLE, API_KEY_VARIABLE, DEVICE_UUID_VARIABLE):
-        assert name in warnings[0].message
-
-
-def test_from_environment_is_disabled_for_an_unusable_api_url(caplog):
-    with caplog.at_level("WARNING"):
-        reporter = BalenaTagReporter.from_environment(
-            environ={
-                API_URL_VARIABLE: "https://",
-                API_KEY_VARIABLE: "fixture-api-key",
-                DEVICE_UUID_VARIABLE: DEVICE_UUID,
-            }
-        )
-
-    assert reporter is None
-    assert any("not a usable API address" in record.message for record in caplog.records)
-
-
-def test_failure_logs_include_http_status_code_without_response_body(calls, caplog):
-    class FakeRequestError(Exception):
-        def __init__(self, body, status_code):
-            super().__init__(body)
-            self.body = body
-            self.status_code = status_code
-
-    failures = [FakeRequestError("Bearer fixture-secret", 401)]
-    reporter = make_reporter(lambda: FakeClient(calls, failures=failures), FrozenClock())
-    try:
-        with caplog.at_level("WARNING"):
-            reporter.set_state(STATE_UNHEALTHY)
-            assert wait_for(lambda: reporter._last_failure_log is not None)
-    finally:
-        reporter.close()
-
-    text = "\n".join(record.message for record in caplog.records)
-    assert "FakeRequestError HTTP 401" in text
-    assert "fixture-secret" not in text
-
-
-def test_default_client_factory_enforces_http_timeout_on_sdk_requests(monkeypatch):
-    import balena.balena_auth as balena_auth
-    import balena.pine as balena_pine
-
-    recorded = []
-
-    class FakeRequests:
-        def request(self, method, url, **kwargs):
-            recorded.append(("request", method, url, kwargs))
-            return "ok"
-
-        def get(self, url, **kwargs):
-            recorded.append(("get", "GET", url, kwargs))
-            return "ok"
-
-    fake_pine_requests = FakeRequests()
-    fake_auth_requests = FakeRequests()
-    monkeypatch.setattr(balena_pine, "requests", fake_pine_requests)
-    monkeypatch.setattr(balena_auth, "requests", fake_auth_requests)
-
-    _default_client_factory("example.invalid", "fixture-api-key")
-    first_pine_proxy = balena_pine.requests
-    first_auth_proxy = balena_auth.requests
-
-    assert isinstance(first_pine_proxy, _TimedRequestsProxy)
-    assert isinstance(first_auth_proxy, _TimedRequestsProxy)
-
-    # Calling the factory again must be idempotent and not double-wrap.
-    _default_client_factory("example.invalid", "fixture-api-key")
-    assert balena_pine.requests is first_pine_proxy
-    assert balena_auth.requests is first_auth_proxy
-
-    balena_pine.requests.request("GET", "https://api.example.invalid/v7/device")
-    balena_auth.requests.get("https://api.example.invalid/whoami")
-    balena_pine.requests.request(
-        "PATCH", "https://api.example.invalid/v7/device_tag", timeout=12.0
-    )
-
-    assert recorded[0][3]["timeout"] == SDK_TIMEOUT_SECONDS
-    assert recorded[1][3]["timeout"] == SDK_TIMEOUT_SECONDS
-    assert recorded[2][3]["timeout"] == 12.0
-
-
-def test_set_state_after_close_is_ignored(calls):
-    reporter = make_reporter(lambda: FakeClient(calls))
-    reporter.close()
-
-    assert reporter.set_state(STATE_CALIBRATED) is False
-    time.sleep(0.1)
-    assert calls == []
-
-
-def test_accuracy_tag_key_and_interval_match_contract():
-    assert ACCURACY_TAG_KEY == "BME688_IAQ_ACCURACY"
-    assert ACCURACY_MIN_INTERVAL_SECONDS == 60.0
-
-
-def test_min_interval_publishes_first_update_immediately_and_coalesces_bursts(calls):
-    reporter = BalenaTagReporter(
-        tag_key=ACCURACY_TAG_KEY,
-        device_uuid=DEVICE_UUID,
-        client_factory=lambda: FakeClient(calls),
-        min_interval_seconds=0.15,
-    )
-    try:
-        assert reporter.set_state("0") is True
-        assert wait_for(lambda: len(calls) == 1)
-
-        # Rapid transitions inside the coalesce window collapse to the latest value.
-        assert reporter.set_state("1") is True
-        assert reporter.set_state("2") is True
-        assert reporter.set_state("3") is True
-        assert wait_for(lambda: len(calls) == 2)
-        assert wait_for(lambda: reporter.acknowledged_state == "3")
-    finally:
-        reporter.close()
-
-    assert calls == [
-        (DEVICE_UUID, ACCURACY_TAG_KEY, "0"),
-        (DEVICE_UUID, ACCURACY_TAG_KEY, "3"),
-    ]
-
-
-def test_clear_state_with_retire_bypasses_min_interval_removes_tag_and_exits_worker(
-    calls,
+@pytest.mark.parametrize("conflict_status", [409, 400])
+def test_read_and_write_tag_upsert_delete_cache_device_id_and_redact_errors(
+    conflict_status, monkeypatch, caplog
 ):
-    removals = []
-    reporter = BalenaTagReporter(
-        tag_key=ACCURACY_TAG_KEY,
-        device_uuid=DEVICE_UUID,
-        client_factory=lambda: FakeClient(calls, removals=removals),
-        min_interval_seconds=ACCURACY_MIN_INTERVAL_SECONDS,
+    server = FakePineServer(
+        initial_tags={REALSENSE_HEALTH_TAG_KEY: "  HEALTHY  "},
+        conflict_status=conflict_status,
     )
-    try:
-        assert reporter.set_state("0") is True
-        assert wait_for(lambda: len(calls) == 1)
+    for name in (API_URL_VARIABLE, API_KEY_VARIABLE, DEVICE_UUID_VARIABLE):
+        monkeypatch.delenv(name, raising=False)
+    assert read_tag(TAG_KEY) is None
 
-        started = time.monotonic()
-        assert reporter.clear_state(retire=True) is True
-        assert wait_for(lambda: len(removals) == 1)
-        assert time.monotonic() - started < 2.0
-        assert wait_for(lambda: not reporter.is_worker_alive)
-        assert reporter.acknowledged_state is None
+    for name, value in VALID_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(module, "_default_client_factory", lambda _key: server.client_factory())
 
-        # Duplicate clear_state is suppressed once removal is acknowledged.
-        assert reporter.clear_state(retire=True) is False
-        assert len(removals) == 1
-    finally:
-        reporter.close()
+    assert read_tag(REALSENSE_HEALTH_TAG_KEY) == "HEALTHY"
+    assert read_tag("MISSING") is None
 
-    assert removals == [(DEVICE_UUID, ACCURACY_TAG_KEY)]
+    assert write_tag(TAG_KEY, STATE_CALIBRATING) is True
+    assert write_tag(TAG_KEY, STATE_CALIBRATED) is True
+    assert write_tag(TAG_KEY, None) is True
+    assert server.tags.get(TAG_KEY) is None
+    assert server.device_lookups == 1
+    assert server.writes == [
+        ("POST", TAG_KEY, STATE_CALIBRATING),
+        ("POST", TAG_KEY, STATE_CALIBRATED),
+        ("PATCH", TAG_KEY, STATE_CALIBRATED),
+        ("DELETE", TAG_KEY, None),
+    ]
+    assert all(client.is_closed for client in server.clients)
 
-
-def test_set_state_restarts_retired_worker(calls):
-    removals = []
-    reporter = BalenaTagReporter(
-        tag_key=ACCURACY_TAG_KEY,
-        device_uuid=DEVICE_UUID,
-        client_factory=lambda: FakeClient(calls, removals=removals),
+    failing = FakePineServer(
+        failures=[
+            httpx.HTTPStatusError(
+                "Bearer fixture-secret-token",
+                request=httpx.Request("GET", f"{BASE_URL}/device_tag"),
+                response=httpx.Response(401, text="Bearer fixture-secret-token"),
+            ),
+            RuntimeError("Bearer fixture-secret-token"),
+        ]
     )
-    try:
-        assert reporter.clear_state(retire=True) is True
-        assert wait_for(lambda: len(removals) == 1)
-        assert wait_for(lambda: not reporter.is_worker_alive)
-
-        assert reporter.set_state("2") is True
-        assert wait_for(lambda: len(calls) == 1)
-        assert wait_for(lambda: reporter.acknowledged_state == "2")
-        assert reporter.is_worker_alive is True
-    finally:
-        reporter.close()
-
-    assert calls == [(DEVICE_UUID, ACCURACY_TAG_KEY, "2")]
-
-
-def test_clear_state_retries_failures_before_retiring(calls):
-    removals = []
-    failures = [RuntimeError("offline"), RuntimeError("still offline")]
-    reporter = BalenaTagReporter(
-        tag_key=ACCURACY_TAG_KEY,
-        device_uuid=DEVICE_UUID,
-        client_factory=lambda: FakeClient(calls, failures=failures, removals=removals),
-        clock=AdvancingClock(),
-    )
-    try:
-        assert reporter.clear_state(retire=True) is True
-        assert wait_for(lambda: len(removals) == 3)
-        assert wait_for(lambda: not reporter.is_worker_alive)
-    finally:
-        reporter.close()
-
-    assert removals == [(DEVICE_UUID, ACCURACY_TAG_KEY)] * 3
-
-
-def test_from_environment_warn_on_missing_false_emits_no_warnings(caplog):
+    monkeypatch.setattr(module, "_default_client_factory", lambda _key: failing.client_factory())
     with caplog.at_level("WARNING"):
-        reporter = BalenaTagReporter.from_environment(
-            tag_key=ACCURACY_TAG_KEY,
-            environ={},
-            warn_on_missing=False,
-        )
+        assert read_tag(TAG_KEY) is None
+        assert write_tag(TAG_KEY, STATE_UNHEALTHY) is False
 
-    assert reporter is None
-    assert caplog.records == []
+    text = "\n".join(record.message for record in caplog.records)
+    assert "fixture-secret-token" not in text
+    assert "HTTPStatusError HTTP 401" in text
+    assert "RuntimeError" in text
+    assert all(client.is_closed for client in failing.clients)
+
+
+def test_missing_or_invalid_env_warns_once_and_spawns_no_worker(monkeypatch, caplog):
+    monkeypatch.delenv(API_URL_VARIABLE, raising=False)
+    monkeypatch.delenv(API_KEY_VARIABLE, raising=False)
+    monkeypatch.delenv(DEVICE_UUID_VARIABLE, raising=False)
+
+    with caplog.at_level("WARNING"):
+        set_tag(TAG_KEY, STATE_CALIBRATED)
+        set_tag(TAG_KEY, STATE_UNHEALTHY)
+        clear_tag(ACCURACY_TAG_KEY)
+
+    assert len(caplog.records) == 1
+    assert "is disabled" in caplog.records[0].message
+    assert module._worker is None
+
+    module._reset_for_tests()
+    monkeypatch.setenv(API_URL_VARIABLE, "https://")
+    monkeypatch.setenv(API_KEY_VARIABLE, "fixture-api-key")
+    monkeypatch.setenv(DEVICE_UUID_VARIABLE, DEVICE_UUID)
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        set_tag(TAG_KEY, STATE_CALIBRATED)
+        set_tag(TAG_KEY, STATE_UNHEALTHY)
+
+    assert len(caplog.records) == 1
+    assert "not a usable API address" in caplog.records[0].message
+    assert module._worker is None
+
+
+def test_module_set_and_clear_tag_publish_deduplicate_and_exit_idle(monkeypatch):
+    server = FakePineServer()
+    for name, value in VALID_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(module, "_default_client_factory", lambda _key: server.client_factory())
+
+    set_tag(TAG_KEY, STATE_CALIBRATED)
+    assert wait_for(lambda: server.tags.get(TAG_KEY) == STATE_CALIBRATED)
+    assert wait_for(lambda: module._worker is not None and not module._worker.is_active)
+    assert server.clients[0].is_closed is True
+
+    # Duplicate value is suppressed without spawning a new client.
+    set_tag(TAG_KEY, STATE_CALIBRATED)
+    assert len(server.clients) == 1
+
+    set_tag(REALSENSE_HEALTH_TAG_KEY, STATE_HEALTHY)
+    clear_tag(TAG_KEY)
+    assert wait_for(
+        lambda: server.tags.get(REALSENSE_HEALTH_TAG_KEY) == STATE_HEALTHY
+        and TAG_KEY not in server.tags
+    )
+    assert wait_for(lambda: not module._worker.is_active)
+    assert all(client.is_closed for client in server.clients)
+
+
+def test_in_flight_superseding_and_aba_revert(monkeypatch):
+    hold = threading.Event()
+    entered = threading.Event()
+    server = FakePineServer(hold=hold, entered=entered)
+    for name, value in VALID_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(module, "_default_client_factory", lambda _key: server.client_factory())
+    worker = _TagWorker(retry_delays=(0.01,))
+
+    hold.set()
+    assert worker.submit(TAG_KEY, STATE_CALIBRATED) is True
+    assert wait_for(lambda: not worker.is_active)
+
+    hold.clear()
+    entered.clear()
+    assert worker.submit(TAG_KEY, STATE_CALIBRATING) is True
+    assert entered.wait(5.0)
+    # Duplicate of in-flight value is suppressed; supersede + revert to CALIBRATED is not.
+    assert worker.submit(TAG_KEY, STATE_CALIBRATING) is False
+    assert worker.submit(TAG_KEY, STATE_UNHEALTHY) is True
+    assert worker.submit(TAG_KEY, STATE_CALIBRATED) is True
+
+    hold.set()
+    assert wait_for(lambda: not worker.is_active)
+    assert server.tags[TAG_KEY] == STATE_CALIBRATED
+    assert [v for m, _, v in server.writes if m == "POST"] == [
+        STATE_CALIBRATED,
+        STATE_CALIBRATING,
+        STATE_CALIBRATED,
+    ]
+
+
+def test_bounded_retry_exhaustion_gives_up_and_exits(monkeypatch, caplog):
+    server = FakePineServer(
+        failures=[RuntimeError("offline"), RuntimeError("offline"), RuntimeError("offline")]
+    )
+    for name, value in VALID_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(module, "_default_client_factory", lambda _key: server.client_factory())
+    worker = _TagWorker(retry_delays=(0.01, 0.01))
+
+    with caplog.at_level("WARNING"):
+        assert worker.submit(TAG_KEY, STATE_CALIBRATED) is True
+        assert wait_for(lambda: not worker.is_active)
+
+    assert len(server.writes) == 3
+    assert any("Giving up on Balena device tag" in r.message for r in caplog.records)
+    assert all(client.is_closed for client in server.clients)
+
+
+def test_superseding_during_backoff_wakes_immediately_with_fresh_budget(monkeypatch):
+    failed = threading.Event()
+
+    def fail_calibrating(key, value):
+        if key == TAG_KEY and value == STATE_CALIBRATING:
+            failed.set()
+            return RuntimeError("token=fixture-secret offline")
+        return None
+
+    server = FakePineServer(fail_on_write=fail_calibrating)
+    for name, value in VALID_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(module, "_default_client_factory", lambda _key: server.client_factory())
+    worker = _TagWorker(retry_delays=(30.0,))
+
+    assert worker.submit(TAG_KEY, STATE_CALIBRATING) is True
+    assert failed.wait(5.0)
+    assert wait_for(lambda: all(c.is_closed for c in server.clients))
+
+    started = time.monotonic()
+    assert worker.submit(TAG_KEY, STATE_UNHEALTHY) is True
+    assert wait_for(lambda: server.tags.get(TAG_KEY) == STATE_UNHEALTHY)
+    assert wait_for(lambda: not worker.is_active)
+    assert time.monotonic() - started < 2.0
 
 
 if __name__ == "__main__":

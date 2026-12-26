@@ -8,12 +8,14 @@ import copy
 import json
 import logging
 import os
+import signal
+import threading
 import time
 import uuid
 from contextlib import suppress
 from multiprocessing import Pipe, Queue
 
-from drivers.BalenaTagReporter import SERIAL_TAG_KEY, BalenaTagReporter
+from drivers.BalenaTagReporter import SERIAL_TAG_KEY, set_tag
 from drivers.DriverManager import DriverManager
 from drivers.NetworkDriver import BluetoothDriver, WiFiManager
 from drivers.sensors.AsyncPublisher import AsyncPublisher
@@ -110,7 +112,7 @@ class MainController:
 
     def __init__(self) -> None:
         self.is_initialized = False
-        self.serial_reporter: BalenaTagReporter | None = None
+        self._manual_scan_requested = False
         fallback_factor: float | None = None
         try:
             calibration = CalibrationLoader("CalibrationDetails.json")
@@ -181,7 +183,21 @@ class MainController:
         self.initialWeight = initial_weight
         self.startingWeight = _clamp_baseline_weight(initial_weight)
         self._lastCapturedWeight = initial_weight
+        self._registerSignalHandlers()
         self.is_initialized = True
+
+    def _registerSignalHandlers(self) -> None:
+        if not hasattr(signal, "SIGUSR1"):
+            return
+        if threading.current_thread() is not threading.main_thread():
+            return
+        try:
+            signal.signal(signal.SIGUSR1, self._handleSigusr1)
+        except Exception as exc:
+            logging.warning("Unable to register SIGUSR1 scan trigger handler: %s", exc)
+
+    def _handleSigusr1(self, _signum, _frame) -> None:
+        self._manual_scan_requested = True
 
     """
     Handles the initial power on setup ensuring WiFi is connected and the bluetooth controller is running
@@ -232,14 +248,21 @@ class MainController:
     """
 
     def handleCallbacks(self):
-        # Check the state of the LidSwitch
-        if self.manager.getEvent("LidSwitch.LID_CLOSED") and self.is_initialized:
-            print("Lid closed event")
-            time.sleep(0.25)
+        # Check the state of the LidSwitch or an authorized local SIGUSR1 scan trigger.
+        lid_closed = self.manager.getEvent("LidSwitch.LID_CLOSED")
+        manual_scan = getattr(self, "_manual_scan_requested", False)
+        if (lid_closed or manual_scan) and self.is_initialized:
+            if manual_scan:
+                self._manual_scan_requested = False
+                logging.info("Manual SIGUSR1 scan trigger received")
+            if lid_closed:
+                print("Lid closed event")
+                time.sleep(0.25)
             captured = self.collectData()
             if captured:
                 self.startingWeight = _clamp_baseline_weight(self._lastCapturedWeight)
-            self.manager.clearEvent("LidSwitch.LID_CLOSED")
+            if lid_closed:
+                self.manager.clearEvent("LidSwitch.LID_CLOSED")
 
         # If at any point we have lost our WiFi connection we want to tell the user that
         if self.manager.getEvent("BluetoothDriver.LOST_WIFI_CONNECTION") and not self.isMuted:
@@ -363,12 +386,21 @@ class MainController:
         self.manager.setEvent("Realsense.CAPTURE")
         self.manager.setEvent("MLX90640.CAPTURE")
 
-        # While the capture events are still set we should just wait until they are cleared meaning they succeeded
+        # Wait for cameras and audio recording to finish. Turn off the high-power white
+        # camera LEDs as soon as both cameras finish instead of waiting up to 8s for audio.
+        cameras_finished = False
         while (
             self.manager.getEvent("Realsense.CAPTURE")
             or self.manager.getEvent("MLX90640.CAPTURE")
             or self.manager.getEvent("SoundController.RECORD")
         ):
+            if (
+                not cameras_finished
+                and not self.manager.getEvent("Realsense.CAPTURE")
+                and not self.manager.getEvent("MLX90640.CAPTURE")
+            ):
+                self.manager.setEvent("LEDDriver.PROCESSING")
+                cameras_finished = True
             time.sleep(0.2)
 
         # Grab captured in-memory speech audio plus visual/spatial file dictionaries
@@ -397,8 +429,9 @@ class MainController:
         fileNames.update(realsense_files)
         fileNames.update(mlx_files)
 
-        # Set the light to yellow before load-cell settling and publishing
-        self.manager.setEvent("LEDDriver.PROCESSING")
+        # Ensure LEDs are in PROCESSING mode before load-cell settling and publishing.
+        if not cameras_finished:
+            self.manager.setEvent("LEDDriver.PROCESSING")
 
         # Mint the scan UUID now and start local ASR while waiting for load-cell debounce.
         uid = str(uuid.uuid4())
@@ -429,43 +462,19 @@ class MainController:
         self.publisherQueue.put((uid, fileNames, payload, None))
         return True
 
-    def _createSerialReporter(self) -> BalenaTagReporter | None:
-        return BalenaTagReporter.from_environment(
-            tag_key=SERIAL_TAG_KEY,
-            warn_on_missing=False,
-        )
-
     def _readSerial(self) -> str:
         return read_cpu_serial()
 
     def _publishSerialTag(self) -> None:
         serial = self._readSerial()
-        if not _is_valid_serial(serial):
-            return
-
-        reporter = self._createSerialReporter()
-        self.serial_reporter = reporter
-        if reporter is None:
-            return
-
-        try:
-            reporter.set_state(serial.strip())
-        except Exception as e:
-            logging.error(f"Unexpected error while reporting device serial tag: {type(e).__name__}")
+        if _is_valid_serial(serial):
+            set_tag(SERIAL_TAG_KEY, serial.strip())
 
     """
     Shutdown device connected via the DriverManager
     """
 
     def kill(self):
-        reporter = getattr(self, "serial_reporter", None)
-        self.serial_reporter = None
-        if reporter is not None:
-            try:
-                reporter.close()
-            except Exception as e:
-                logging.error(f"Device serial reporter did not shut down: {e}")
-
         manager = getattr(self, "manager", None)
         if manager is not None:
             manager.kill()

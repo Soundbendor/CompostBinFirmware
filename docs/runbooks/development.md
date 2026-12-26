@@ -38,7 +38,7 @@ make PYTHON=/absolute/path/to/python check
 
 `make test` is the sole test entry point. It runs the pytest suite under `src/tests/unit` with `src` on `PYTHONPATH`.
 
-`src/tests/unit/sensors/bme688_test.py` and `src/tests/unit/drivers/balena_tag_reporter_test.py` stub the vendored BSEC extension and the balena SDK with recording doubles. They must stay offline: never point a workstation test at a live API, and never add a real API key to a test.
+`src/tests/unit/sensors/bme688_test.py` and `src/tests/unit/drivers/balena_tag_reporter_test.py` stub the vendored BSEC extension and openBalena Pine HTTP transport (`httpx.MockTransport`) with recording doubles. They must stay offline: never point a workstation test at a live API, and never add a real API key to a test.
 
 ## Search boundaries
 
