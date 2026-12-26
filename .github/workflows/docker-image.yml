@@ -24,7 +24,7 @@ jobs:
       - name: Test transcription, upload retries, and RealSense encoding
         working-directory: src
         run: |
-          python -m pip install httpx==0.28.1 numpy pillow pytest
+          python -m pip install httpx==0.28.1 numpy pillow pytest trimesh==5.2.6
           PYTHONPATH=. python -m pytest -q tests/unit/test_transcription.py tests/unit/sensors/realsense_camera_test.py
 
       # 2. Set up QEMU static binaries to handle cross-platform emulation
