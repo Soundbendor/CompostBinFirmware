@@ -1,26 +1,29 @@
 """Unit tests for MainController.collectData() LED handshake and RealSense failure handling."""
 
 import importlib
-from multiprocessing import Pipe, Queue, Value
 import sys
+from multiprocessing import Pipe, Queue, Value
 from types import ModuleType
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
 
 
 def _load_main_controller_module():
-    stubs = {
-        "bme68x": ModuleType("bme68x"),
-        "bme68xConstants": ModuleType("bme68xConstants"),
-        "bsecConstants": ModuleType("bsecConstants"),
+    bme68x_mod: Any = ModuleType("bme68x")
+    bme68x_constants_mod: Any = ModuleType("bme68xConstants")
+    bsec_constants_mod: Any = ModuleType("bsecConstants")
+    bme68x_mod.BME68X = object
+    bme68x_constants_mod.BME68X_ENABLE = 1
+    bme68x_constants_mod.BME68X_PARALLEL_MODE = 2
+    bsec_constants_mod.BSEC_SAMPLE_RATE_LP = 0.33333
+    stubs: dict[str, ModuleType] = {
+        "bme68x": bme68x_mod,
+        "bme68xConstants": bme68x_constants_mod,
+        "bsecConstants": bsec_constants_mod,
         "pyrealsense2": ModuleType("pyrealsense2"),
-        "PyNAU7802": ModuleType("PyNAU7802"),
     }
-    stubs["bme68x"].BME68X = object
-    stubs["bme68xConstants"].BME68X_ENABLE = 1
-    stubs["bme68xConstants"].BME68X_PARALLEL_MODE = 2
-    stubs["bsecConstants"].BSEC_SAMPLE_RATE_LP = 0.33333
 
     previous = {name: sys.modules.get(name) for name in stubs}
     for name, mod in stubs.items():
@@ -49,12 +52,17 @@ class FakeManager:
                     "weight_delta": Value("d", 0.0),
                 }
             },
+            "BluetoothDriver": {
+                "data": {
+                    "muted": Value("i", 0),
+                }
+            },
         }
 
-    def getData(self):
+    def getData(self):  # noqa: N802
         return self._data
 
-    def getJSON(self):
+    def getJSON(self):  # noqa: N802
         return {
             "NAU7802": {
                 "data": {
@@ -64,7 +72,7 @@ class FakeManager:
             },
         }
 
-    def setEvent(self, name: str):
+    def setEvent(self, name: str):  # noqa: N802
         self.events_set.append(name)
         self._active_events.add(name)
         if name == "LEDDriver.CAMERA" and self.auto_ack_camera_ready:
@@ -73,11 +81,11 @@ class FakeManager:
             # Simulate immediate completion so collectData() proceeds to Pipe.recv().
             self._active_events.discard(name)
 
-    def clearEvent(self, name: str):
+    def clearEvent(self, name: str):  # noqa: N802
         self.events_cleared.append(name)
         self._active_events.discard(name)
 
-    def getEvent(self, name: str) -> bool:
+    def getEvent(self, name: str) -> bool:  # noqa: N802
         return name in self._active_events
 
 
@@ -149,8 +157,9 @@ def test_collect_data_proceeds_after_camera_ready_timeout():
     )
     mlx_child.send({"heatmapImage": "../data/heat.jpg"})
 
-    with patch.object(module, "CAMERA_LED_READY_TIMEOUT_SECONDS", 0.0), patch.object(
-        module.time, "sleep"
+    with (
+        patch.object(module, "CAMERA_LED_READY_TIMEOUT_SECONDS", 0.0),
+        patch.object(module.time, "sleep"),
     ):
         ok = controller.collectData()
 
@@ -232,8 +241,10 @@ def test_validate_capture_result_checks_type_error_missing_and_invalid_paths():
     assert module._validate_capture_result({"heatmapImage": "../data/h.jpg"}, required) is None
     assert "unexpected payload" in module._validate_capture_result("bad", required)
     assert module._validate_capture_result({"error": "I2C NACK"}, required) == "I2C NACK"
-    assert "missing keys: heatmapImage" == module._validate_capture_result({}, required)
-    assert "invalid file paths" in module._validate_capture_result({"heatmapImage": "   "}, required)
+    assert module._validate_capture_result({}, required) == "missing keys: heatmapImage"
+    assert "invalid file paths" in module._validate_capture_result(
+        {"heatmapImage": "   "}, required
+    )
     assert "invalid file paths" in module._validate_capture_result({"heatmapImage": None}, required)
 
 
@@ -258,9 +269,7 @@ def test_collect_data_dispatches_pretranscription_before_load_cell_debounce():
 
     def fake_sleep(seconds):
         if seconds == 6:
-            pretranscribe_seen_before_sleep.append(
-                controller.pretranscribeQueue.get(timeout=1.0)
-            )
+            pretranscribe_seen_before_sleep.append(controller.pretranscribeQueue.get(timeout=1.0))
 
     with patch.object(module.time, "sleep", side_effect=fake_sleep):
         ok = controller.collectData()
@@ -293,3 +302,154 @@ def test_collect_data_does_not_dispatch_pretranscription_on_camera_error(tmp_pat
 
     assert ok is False
     assert controller.pretranscribeQueue.empty()
+
+
+def test_initial_setup_does_not_tare_on_boot():
+    module = _load_main_controller_module()
+    controller, _, _, _ = _build_controller(module, auto_ack_camera_ready=True)
+    controller.isMuted = True
+    controller.isBootFromUpdate = False
+    controller.wifiManager = type(
+        "FakeWifi", (), {"checkConnection": lambda self: {"internet_access": True}}
+    )()
+
+    cleared_all = []
+    controller.manager.clearAllEvents = lambda: cleared_all.append(True)
+
+    with patch.object(module.time, "sleep"):
+        controller.initialSetup()
+
+    assert "NAU7802.TARE" not in controller.manager.events_set
+    assert cleared_all == [True]
+
+
+def test_collect_data_waits_for_settled_flag_and_uses_single_atomic_snapshot():
+    module = _load_main_controller_module()
+    controller, sound_queue, realsense_child, mlx_child = _build_controller(
+        module, auto_ack_camera_ready=True
+    )
+    controller.manager._data["NAU7802"]["data"]["settled"] = Value("i", 0)
+    controller.manager._data["NAU7802"]["data"]["weight_stddev"] = Value("d", 0.4)
+
+    sound_queue.put({"audio": np.zeros(0, dtype=np.float32), "sample_rate": 16000})
+    realsense_child.send(
+        {
+            "topologyMap": "../data/depth.ply",
+            "depthImage": "../data/depth.jpg",
+            "colorImage": "../data/color.jpg",
+        }
+    )
+    mlx_child.send({"heatmapImage": "../data/heat.jpg"})
+
+    now = [0.0]
+
+    def fake_monotonic():
+        return now[0]
+
+    def fake_sleep(seconds):
+        now[0] += seconds
+        if now[0] >= 1.5:
+            controller.manager._data["NAU7802"]["data"]["weight"].value = 180.0
+            controller.manager._data["NAU7802"]["data"]["settled"].value = 1
+
+    # Simulate concurrent weight mutation right inside getJSON() after snapshot
+    orig_get_json = controller.manager.getJSON
+
+    def mutating_get_json():
+        controller.manager._data["NAU7802"]["data"]["weight"].value = 999.0
+        return orig_get_json()
+
+    controller.manager.getJSON = mutating_get_json
+
+    with (
+        patch.object(module.time, "monotonic", side_effect=fake_monotonic),
+        patch.object(module.time, "sleep", side_effect=fake_sleep),
+    ):
+        ok = controller.collectData()
+
+    assert ok is True
+    assert now[0] < module.LOAD_CELL_SETTLE_TIMEOUT_SECONDS
+    _, _, payload_json, _ = controller.publisherQueue.get(timeout=1.0)
+    # Single atomic snapshot preserved despite mid-getJSON mutation
+    assert payload_json["NAU7802"]["data"]["weight"] == 180.0
+    assert payload_json["NAU7802"]["data"]["weight_delta"] == 80.0
+    assert controller._lastCapturedWeight == 180.0
+
+    # Mutating the manager's shared JSON dict later must not mutate the queued payload.
+    controller.manager._data["NAU7802"]["data"]["weight"].value = -50.0
+    controller.manager.getJSON()
+    assert payload_json["NAU7802"]["data"]["weight"] == 180.0
+
+
+def test_wait_for_settled_weight_short_circuits_when_load_cell_unhealthy():
+    module = _load_main_controller_module()
+    controller, _, _, _ = _build_controller(module, auto_ack_camera_ready=True)
+    controller.manager._data["NAU7802"]["data"]["settled"] = Value("i", 0)
+    controller.manager._data["NAU7802"]["data"]["healthy"] = Value("i", 0)
+    controller.manager._data["NAU7802"]["data"]["weight"].value = 142.5
+
+    sleeps: list[float] = []
+    with patch.object(module.time, "sleep", side_effect=sleeps.append):
+        weight = controller._waitForSettledWeight()
+
+    assert weight == 142.5
+    assert sleeps == []
+
+
+def test_clamp_baseline_weight_preserves_minor_zero_drift_and_clamps_missing_liner():
+    module = _load_main_controller_module()
+
+    assert module._clamp_baseline_weight(265.0) == 265.0
+    assert module._clamp_baseline_weight(0.0) == 0.0
+    assert module._clamp_baseline_weight(-9.2) == -9.2
+    assert module._clamp_baseline_weight(-50.0) == -50.0
+    assert module._clamp_baseline_weight(-50.1) == 0.0
+    assert module._clamp_baseline_weight(-342.75) == 0.0
+
+
+def test_handle_callbacks_clamps_missing_liner_baseline_before_next_deposit():
+    module = _load_main_controller_module()
+    controller, sound_queue, realsense_child, mlx_child = _build_controller(
+        module, auto_ack_camera_ready=True
+    )
+    controller.is_initialized = True
+    controller.isMuted = False
+    controller.startingWeight = 394.73
+    controller.manager._data["NAU7802"]["data"]["settled"] = Value("i", 1)
+    controller.manager._data["NAU7802"]["data"]["weight_stddev"] = Value("d", 0.5)
+
+    media_packet = {
+        "topologyMap": "../data/depth.ply",
+        "depthImage": "../data/depth.jpg",
+        "colorImage": "../data/color.jpg",
+    }
+
+    # Scan 1: inner bucket/liner removed (-342.75 g) and lid closed.
+    controller.manager._data["NAU7802"]["data"]["weight"].value = -342.75
+    controller.manager.setEvent("LidSwitch.LID_CLOSED")
+    sound_queue.put({"audio": np.zeros(0, dtype=np.float32), "sample_rate": 16000})
+    realsense_child.send(dict(media_packet))
+    mlx_child.send({"heatmapImage": "../data/heat.jpg"})
+
+    with patch.object(module.time, "sleep"):
+        controller.handleCallbacks()
+
+    _, _, first_payload, _ = controller.publisherQueue.get(timeout=1.0)
+    assert first_payload["NAU7802"]["data"]["weight"] == -342.75
+    assert first_payload["NAU7802"]["data"]["weight_delta"] == -342.75 - 394.73
+    assert controller.startingWeight == 0.0
+
+    # Scan 2: inner bucket/liner reinstalled + 265.06 g deposit added before lid close.
+    controller.manager._data["NAU7802"]["data"]["weight"].value = 265.06
+    controller.manager.setEvent("LidSwitch.LID_CLOSED")
+    sound_queue.put({"audio": np.zeros(0, dtype=np.float32), "sample_rate": 16000})
+    realsense_child.send(dict(media_packet))
+    mlx_child.send({"heatmapImage": "../data/heat.jpg"})
+
+    with patch.object(module.time, "sleep"):
+        controller.handleCallbacks()
+
+    _, _, second_payload, _ = controller.publisherQueue.get(timeout=1.0)
+    assert second_payload["NAU7802"]["data"]["weight"] == 265.06
+    assert second_payload["NAU7802"]["data"]["weight_delta"] == 265.06
+    assert controller.startingWeight == 265.06

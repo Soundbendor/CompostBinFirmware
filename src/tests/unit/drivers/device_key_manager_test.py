@@ -293,6 +293,10 @@ def test_debug_clear_cache_preserves_enrolled_credentials(tmp_path, monkeypatch)
     creds.write_text('{"apiKey": "fixture-keep-me"}', encoding="utf-8")
     bme_state = data_dir / BME688_STATE_FILENAME
     bme_state.write_text("[0, 1, 2]", encoding="utf-8")
+    cal_dir = data_dir / "calibration"
+    cal_dir.mkdir()
+    nau_cal = cal_dir / "nau7802.json"
+    nau_cal.write_text('{"calibration_factor": 168.0, "zero_offset": 0.0, "gain": 64}', encoding="utf-8")
     stale_scan = data_dir / "colorImage_2026-01-01--00-00-00.jpg"
     stale_scan.write_bytes(b"fake-image")
 
@@ -302,6 +306,7 @@ def test_debug_clear_cache_preserves_enrolled_credentials(tmp_path, monkeypatch)
 
     assert creds.is_file()
     assert bme_state.is_file()
+    assert nau_cal.is_file()
     assert not stale_scan.exists()
     assert CREDENTIALS_FILENAME in PROTECTED_DATA_FILES
     assert BME688_STATE_FILENAME in PROTECTED_DATA_FILES

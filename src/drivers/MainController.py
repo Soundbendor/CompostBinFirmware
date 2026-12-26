@@ -4,14 +4,16 @@ Will Richards, Oregon State University, 2024
 Provides the top level of the whole system so individual components can be utilized individually without needing to give them their own thread via the DriverManager
 """
 
+import copy
 import json
+import logging
 import os
 import time
 import uuid
-import logging
+from contextlib import suppress
 from multiprocessing import Pipe, Queue
 
-from drivers.BalenaTagReporter import BalenaTagReporter, SERIAL_TAG_KEY
+from drivers.BalenaTagReporter import SERIAL_TAG_KEY, BalenaTagReporter
 from drivers.DriverManager import DriverManager
 from drivers.NetworkDriver import BluetoothDriver, WiFiManager
 from drivers.sensors.AsyncPublisher import AsyncPublisher
@@ -26,12 +28,17 @@ from drivers.sensors.RealsenseCamera import RealsenseCam
 from drivers.sensors.SoundController import SoundController
 
 # Additional Helper Methods
-from helpers import CalibrationLoader, Logging, read_cpu_serial
+from helpers import CalibrationLoader, read_cpu_serial
 from helpers.audio_dsp import TARGET_SAMPLE_RATE
 
 _PLACEHOLDER_SERIALS = frozenset({"", "0000000000000000", "ERROR000000000"})
 CAMERA_LED_READY_TIMEOUT_SECONDS = 1.0
 CAMERA_LED_READY_POLL_SECONDS = 0.02
+LOAD_CELL_SETTLE_TIMEOUT_SECONDS = 8.0
+LOAD_CELL_MIN_SETTLE_WAIT_SECONDS = 2.0
+LOAD_CELL_SETTLE_POLL_SECONDS = 0.1
+LOAD_CELL_LEGACY_DEBOUNCE_SECONDS = 6
+LINER_REMOVED_BASELINE_THRESHOLD_GRAMS = -50.0
 REQUIRED_REALSENSE_KEYS = frozenset({"topologyMap", "depthImage", "colorImage"})
 REQUIRED_MLX_KEYS = frozenset({"heatmapImage"})
 
@@ -44,14 +51,10 @@ def _is_valid_serial(serial: str | None) -> bool:
         return False
     if candidate.upper().startswith("ERROR"):
         return False
-    if set(candidate) == {"0"}:
-        return False
-    return True
+    return set(candidate) != {"0"}
 
 
-def _validate_capture_result(
-    result: object, required_keys: frozenset[str]
-) -> str | None:
+def _validate_capture_result(result: object, required_keys: frozenset[str]) -> str | None:
     """Return an error description if a capture pipe payload is invalid, else None."""
     if not isinstance(result, dict):
         return f"unexpected payload {result!r}"
@@ -61,13 +64,41 @@ def _validate_capture_result(
     if missing:
         return f"missing keys: {', '.join(missing)}"
     invalid = sorted(
-        key
-        for key in required_keys
-        if not isinstance(result[key], str) or not result[key].strip()
+        key for key in required_keys if not isinstance(result[key], str) or not result[key].strip()
     )
     if invalid:
         return f"invalid file paths for keys: {', '.join(invalid)}"
     return None
+
+
+def _clamp_baseline_weight(
+    weight_g: float,
+    *,
+    liner_removed_threshold_g: float = LINER_REMOVED_BASELINE_THRESHOLD_GRAMS,
+) -> float:
+    """Clamp missing-liner negative weights to 0.0 g for future delta baselines.
+
+    Preserves small negative readings within ``[liner_removed_threshold_g, 0.0)``
+    so normal empty-bin zero drift cancels out across consecutive scans, while
+    preventing a lid closure with the removable inner bucket/liner removed from
+    inflating the next deposit's ``weight_delta``.
+
+    Args:
+        weight_g: Settled scale reading in grams relative to the tared bin+liner zero.
+        liner_removed_threshold_g: Negative gram threshold below which the inner
+            liner/bucket is treated as removed.
+
+    Returns:
+        ``0.0`` when ``weight_g < liner_removed_threshold_g``, otherwise ``weight_g``.
+    """
+    if weight_g < liner_removed_threshold_g:
+        logging.info(
+            "Clamping negative baseline weight %.2f g (< %.1f g; liner likely removed) to 0.0 g",
+            weight_g,
+            liner_removed_threshold_g,
+        )
+        return 0.0
+    return weight_g
 
 
 class MainController:
@@ -75,10 +106,20 @@ class MainController:
     Create a new instance of our main controlller
     """
 
+    _lastCapturedWeight: float = 0.0  # noqa: N815
+
     def __init__(self) -> None:
         self.is_initialized = False
         self.serial_reporter: BalenaTagReporter | None = None
-        calibration = CalibrationLoader("CalibrationDetails.json")
+        fallback_factor: float | None = None
+        try:
+            calibration = CalibrationLoader("CalibrationDetails.json")
+            fallback_factor = calibration.get("NAU7802_CALIBRATION_FACTOR")
+        except (OSError, ValueError, KeyError) as exc:
+            logging.warning(
+                "Legacy CalibrationDetails.json unavailable (%s); relying on NAU7802 calibration store.",
+                exc,
+            )
 
         if not os.path.exists("../data/"):
             os.mkdir("../data/")
@@ -103,15 +144,13 @@ class MainController:
         # Create a manager device passing the NAU7802 in as well as a generic TestDriver that just adds two numbers
         self.manager = DriverManager(
             LEDDriver(self.isBootFromUpdate),
-            NAU7802(calibration.get("NAU7802_CALIBRATION_FACTOR")),
+            NAU7802(fallback_factor),
             BME688(),
             MLX90640(mlxControllerConenction),
             LidSwitch(),
             RealsenseCam(realsenseControllerConenction),
             SoundController(self.soundControllerQueue, self.isMuted),
-            AsyncPublisher(
-                self.publisherQueue, pretranscribeQueue=self.pretranscribeQueue
-            ),
+            AsyncPublisher(self.publisherQueue, pretranscribeQueue=self.pretranscribeQueue),
             BluetoothDriver(self.isMuted),
         )
 
@@ -134,17 +173,14 @@ class MainController:
         # TODO: Check that sensors have successfully calibrated at startup time
         if not self.manager.isBMECalibrated:
             # TODO: Fork a new job for burn-in curve, set timer to re-start BME688 sensor
-            logging.error(
-                "No BME688 sensor calibration curve found. Triggering 24hr burn-in"
-            )
+            logging.error("No BME688 sensor calibration curve found. Triggering 24hr burn-in")
             self.manager.setEvent("BME688.CALIBRATE")
 
-        # First-time setup weight
-        self.initialWeight = self.manager.getData()["NAU7802"]["data"]["weight"].value
-        self.startingWeight = (
-            self.manager.getData()["NAU7802"]["data"]["weight"].value
-            - self.initialWeight
-        )
+        # Snapshot initial bin weight without boot-taring so existing compost mass is preserved.
+        initial_weight = self._snapshotWeight()
+        self.initialWeight = initial_weight
+        self.startingWeight = _clamp_baseline_weight(initial_weight)
+        self._lastCapturedWeight = initial_weight
         self.is_initialized = True
 
     """
@@ -181,35 +217,14 @@ class MainController:
         except KeyboardInterrupt:
             pass
 
-        if (
-            not self.isMuted
-            and not self.isBootFromUpdate
-            and bool(wifiState["internet_access"])
-        ):
+        if not self.isMuted and not self.isBootFromUpdate and bool(wifiState["internet_access"]):
             self.manager.setEvent("SoundController.CONNECTED_TO_WIFI")
             while self.manager.getEvent("SoundController.CONNECTED_TO_WIFI"):
                 time.sleep(0.1)
 
-        hadToWaitForClose = False
-        # Check if the lid is open before taring and if so then yell at the user
-        while self.manager.getData()["LidSwitch"]["data"]["Lid_State"].value == 1:
-            hadToWaitForClose = True
-            self.manager.setEvent("SoundController.CLOSE_LID_TO_TARE")
-            while self.manager.getEvent("SoundController.CLOSE_LID_TO_TARE"):
-                time.sleep(0.1)
-            time.sleep(1)
-
-        # If we did have to wait for the lid to close we need to just wait a while before we tare
-        if hadToWaitForClose:
-            time.sleep(6)
-
-        self.manager.clearEvent("LidSwitch.LID_CLOSED")
-
-        # Set a lid tare event
-        self.manager.setEvent("NAU7802.TARE")
-        while self.manager.getEvent("NAU7802.TARE"):
-            time.sleep(1.0)
-
+        # Do not tare the scale on boot/OTA restart; per-device zero_offset is
+        # persisted in /firmware/data/calibration/nau7802.json so existing compost
+        # weight survives reboots.
         self.manager.clearAllEvents()
 
     """
@@ -221,34 +236,22 @@ class MainController:
         if self.manager.getEvent("LidSwitch.LID_CLOSED") and self.is_initialized:
             print("Lid closed event")
             time.sleep(0.25)
-            self.collectData()
-
-            # After the last sample is done being collected we want to get the current weight
-            self.startingWeight = self.manager.getData()["NAU7802"]["data"][
-                "weight"
-            ].value
+            captured = self.collectData()
+            if captured:
+                self.startingWeight = _clamp_baseline_weight(self._lastCapturedWeight)
             self.manager.clearEvent("LidSwitch.LID_CLOSED")
 
         # If at any point we have lost our WiFi connection we want to tell the user that
-        if (
-            self.manager.getEvent("BluetoothDriver.LOST_WIFI_CONNECTION")
-            and not self.isMuted
-        ):
+        if self.manager.getEvent("BluetoothDriver.LOST_WIFI_CONNECTION") and not self.isMuted:
             self.manager.setEvent("SoundController.NO_WIFI")
             self.manager.clearEvent("BluetoothDriver.LOST_WIFI_CONNECTION")
 
         # If at any point we have lost our WiFi connection we want to tell the user that
-        if (
-            self.manager.getEvent("BluetoothDriver.GOT_WIFI_CONNECTION")
-            and not self.isMuted
-        ):
+        if self.manager.getEvent("BluetoothDriver.GOT_WIFI_CONNECTION") and not self.isMuted:
             self.manager.setEvent("SoundController.CONNECTED_TO_WIFI")
             self.manager.clearEvent("BluetoothDriver.GOT_WIFI_CONNECTION")
 
-        if (
-            self.manager.getEvent("BluetoothDriver.BLUETOOTH_STOPPED")
-            and not self.isMuted
-        ):
+        if self.manager.getEvent("BluetoothDriver.BLUETOOTH_STOPPED") and not self.isMuted:
             self.manager.setEvent("SoundController.BLUETOOTH_STOPPED")
             self.manager.clearEvent("BluetoothDriver.BLUETOOTH_STOPPED")
 
@@ -283,6 +286,57 @@ class MainController:
             time.sleep(CAMERA_LED_READY_POLL_SECONDS)
         return True
 
+    def _get_nau7802_data(self) -> dict:
+        return self.manager.getData()["NAU7802"]["data"]
+
+    def _snapshotWeight(self) -> float:
+        return float(self._get_nau7802_data()["weight"].value)
+
+    def _waitForSettledWeight(self, timeout_s: float | None = None) -> float:
+        """Wait for the load cell rolling window to settle and return one atomic snapshot."""
+        nau_data = self._get_nau7802_data()
+        settled_flag = nau_data.get("settled")
+        if settled_flag is None:
+            time.sleep(LOAD_CELL_LEGACY_DEBOUNCE_SECONDS)
+            return float(nau_data["weight"].value)
+
+        budget = (
+            LOAD_CELL_SETTLE_TIMEOUT_SECONDS if timeout_s is None else max(0.0, float(timeout_s))
+        )
+        start = time.monotonic()
+        min_wait_deadline = start + min(LOAD_CELL_MIN_SETTLE_WAIT_SECONDS, budget)
+        deadline = start + budget
+
+        while True:
+            healthy_flag = nau_data.get("healthy")
+            if healthy_flag is not None and not bool(healthy_flag.value):
+                logging.warning(
+                    "NAU7802 is unhealthy during settle wait; using latest filtered weight"
+                )
+                break
+            now = time.monotonic()
+            if now >= min_wait_deadline and bool(settled_flag.value):
+                break
+            if now >= deadline:
+                stddev_val = nau_data.get("weight_stddev")
+                logging.warning(
+                    "NAU7802 did not settle within %.1fs (stddev=%s g); using latest filtered weight",
+                    budget,
+                    f"{stddev_val.value:.2f}" if stddev_val is not None else "unknown",
+                )
+                break
+            time.sleep(LOAD_CELL_SETTLE_POLL_SECONDS)
+
+        weight_g = float(nau_data["weight"].value)
+        stddev_val = nau_data.get("weight_stddev")
+        logging.info(
+            "NAU7802 settled snapshot: weight=%.2f g (stddev=%s g, settled=%d)",
+            weight_g,
+            f"{stddev_val.value:.2f}" if stddev_val is not None else "unknown",
+            int(bool(settled_flag.value)),
+        )
+        return weight_g
+
     def _cleanupPartialCaptureFiles(self, *result_dicts) -> None:
         for result in result_dicts:
             if not isinstance(result, dict):
@@ -290,10 +344,8 @@ class MainController:
             for key, path in result.items():
                 if key == "error" or not isinstance(path, str) or not path:
                     continue
-                try:
+                with suppress(OSError):
                     os.remove(path)
-                except OSError:
-                    pass
 
     """
     Collect a sample from all of the sensors on the device
@@ -357,24 +409,24 @@ class MainController:
             if isinstance(sound_result, dict)
             else TARGET_SAMPLE_RATE
         )
-        if (
-            pretranscribe_queue is not None
-            and audio is not None
-            and getattr(audio, "size", 0) > 0
-        ):
+        if pretranscribe_queue is not None and audio is not None and getattr(audio, "size", 0) > 0:
             pretranscribe_queue.put((uid, audio, sample_rate))
 
         # Add the most recent batch of data to the publishing queue
 
         self.manager.setEvent("SoundController.STOP_RECORDING")
 
-        # Wait for debounce time for load cell
-        time.sleep(6)
-        data = self.manager.getData()
-        data["NAU7802"]["data"]["weight_delta"].value = (
-            data["NAU7802"]["data"]["weight"].value - self.startingWeight
-        )
-        self.publisherQueue.put((uid, fileNames, self.manager.getJSON(), None))
+        # Wait for load-cell settling and derive weight, weight_delta, and the
+        # next startingWeight from a single atomic snapshot.
+        current_weight = self._waitForSettledWeight()
+        weight_delta = current_weight - self.startingWeight
+        self._get_nau7802_data()["weight_delta"].value = weight_delta
+
+        payload = copy.deepcopy(self.manager.getJSON())
+        payload["NAU7802"]["data"]["weight"] = current_weight
+        payload["NAU7802"]["data"]["weight_delta"] = weight_delta
+        self._lastCapturedWeight = current_weight
+        self.publisherQueue.put((uid, fileNames, payload, None))
         return True
 
     def _createSerialReporter(self) -> BalenaTagReporter | None:
@@ -399,9 +451,7 @@ class MainController:
         try:
             reporter.set_state(serial.strip())
         except Exception as e:
-            logging.error(
-                f"Unexpected error while reporting device serial tag: {type(e).__name__}"
-            )
+            logging.error(f"Unexpected error while reporting device serial tag: {type(e).__name__}")
 
     """
     Shutdown device connected via the DriverManager
@@ -427,6 +477,6 @@ class MainController:
 
     def loadConfig(self):
         if os.path.exists("../data/config.json"):
-            with open("../data/config.json", "r") as inFile:
+            with open("../data/config.json") as inFile:
                 data = json.load(inFile)
                 self.isMuted = bool(data["muted"])

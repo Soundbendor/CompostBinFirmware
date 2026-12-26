@@ -1,40 +1,45 @@
 #!../../venv/bin/python
-from time import sleep, time
 import os
+from time import sleep, time
 
-from helpers import Logging, CalibrationLoader
 from drivers.DriverManager import DriverManager
-from drivers.sensors.NAU7802 import NAU7802
 from drivers.sensors.LidSwitch import LidSwitch
+from drivers.sensors.NAU7802 import NAU7802
+from helpers import CalibrationLoader, Logging
 
 if __name__ == "__main__":
-    # Change our current working directory to this file so our relative paths still work no matter where this file was called from
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
     logger = Logging()
     calibration = CalibrationLoader("../CalibrationDetails.json")
-    manager = DriverManager(NAU7802(calibration.get("NAU7802_CALIBRATION_FACTOR")), LidSwitch())
-    with open("../../data/weightTest.csv", 'w') as output:
-        output.write("time, human_avg_weight(g), load_cell_average, raw_adc, lid_state\n")
-    
-    while True:
+    manager = DriverManager(
+        NAU7802(
+            calibration.get("NAU7802_CALIBRATION_FACTOR"),
+            data_dir="../../data",
+            fallback_file="../CalibrationDetails.json",
+        ),
+        LidSwitch(),
+    )
+    with open("../../data/weightTest.csv", "w", encoding="utf-8") as output:
+        output.write("time,weight_g,raw_adc,weight_stddev_g,settled,healthy,lid_state\n")
+        output.flush()
         try:
-            with open("../../data/weightTest.csv", 'a') as output:
-                lidState = "0"
-                
-                # Check the state of the LidSwitch
+            while True:
+                lid_state = "0"
                 if manager.getEvent("LidSwitch.LID_CLOSED"):
-                    lidState = "-250"
+                    lid_state = "-250"
                     manager.clearEvent("LidSwitch.LID_CLOSED")
-
-                # Check the state of the LidSwitch
                 elif manager.getEvent("LidSwitch.LID_OPENED"):
-                    lidState = "250"
+                    lid_state = "250"
                     manager.clearEvent("LidSwitch.LID_OPENED")
 
-                jsonOut = manager.getJSON()   
-                output.write(f"{time()},{jsonOut['NAU7802']['data']['weight']},{jsonOut['NAU7802']['data']['nau_average']},{jsonOut['NAU7802']['data']['raw_adc']}, {lidState}\n")         
-            sleep(0.1)
+                json_out = manager.getJSON()
+                nau = json_out["NAU7802"]["data"]
+                output.write(
+                    f"{time()},{nau['weight']},{nau['raw_adc']},"
+                    f"{nau['weight_stddev']},{nau['settled']},{nau['healthy']},{lid_state}\n"
+                )
+                output.flush()
+                sleep(0.1)
         except KeyboardInterrupt:
             manager.kill()
-            break

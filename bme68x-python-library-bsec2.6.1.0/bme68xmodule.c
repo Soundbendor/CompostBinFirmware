@@ -55,6 +55,7 @@ typedef struct
 {
     PyObject_HEAD
     int linux_device;
+    struct pi3g_i2c_ctx i2c_ctx;
     float temp_offset;
     struct bme68x_dev bme;
     struct bme68x_conf conf;
@@ -73,16 +74,29 @@ typedef struct
     uint8_t op_mode;
     uint16_t sample_count;
     uint8_t debug_mode;
+    uint8_t pending_bsec_measurement;
+    int64_t pending_bsec_timestamp;
+    int32_t pending_bsec_process_data;
 } BMEObject;
+
+static int
+bme68x_close_i2c_handle(BMEObject *self)
+{
+    int rslt = 0;
+    if (self->linux_device >= 0)
+    {
+        rslt = close(self->linux_device);
+        self->linux_device = -1;
+    }
+    self->i2c_ctx.fd = -1;
+    self->i2c_ctx.addr = 0;
+    return rslt;
+}
 
 static void
 bme68x_dealloc(BMEObject *self)
 {
-    if (self->linux_device >= 0)
-    {
-        close(self->linux_device);
-        self->linux_device = -1;
-    }
+    bme68x_close_i2c_handle(self);
     if (self->data != NULL)
     {
         free(self->data);
@@ -99,6 +113,8 @@ bme68x_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
     if (self != NULL)
     {
         self->linux_device = -1;
+        self->i2c_ctx.fd = -1;
+        self->i2c_ctx.addr = 0;
         self->temp_offset = 0.0f;
 
         self->bme.amb_temp = 25;
@@ -133,7 +149,7 @@ bme68x_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
         self->bme.delay_us = pi3g_delay_us;
         self->bme.info_msg = 0;
         self->bme.intf = BME68X_I2C_INTF;
-        self->bme.intf_ptr = &(self->linux_device);
+        self->bme.intf_ptr = &(self->i2c_ctx);
         self->bme.intf_rslt = 0;
         self->bme.mem_page = 0;
         self->bme.read = pi3g_read;
@@ -193,6 +209,9 @@ bme68x_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
         self->op_mode = BME68X_SLEEP_MODE;
         self->sample_count = 0;
         self->debug_mode = 0;
+        self->pending_bsec_measurement = 0;
+        self->pending_bsec_timestamp = 0;
+        self->pending_bsec_process_data = 0;
     }
     return (PyObject *)self;
 }
@@ -203,11 +222,8 @@ bme68x_init_type(BMEObject *self, PyObject *args, PyObject *kwds)
     static char *kwlist1[] = {"i2c_addr", NULL};
     static char *kwlist2[] = {"i2c_addr", "debug_mode", NULL};
 
-    if (self->linux_device >= 0)
-    {
-        close(self->linux_device);
-        self->linux_device = -1;
-    }
+    bme68x_close_i2c_handle(self);
+    self->pending_bsec_measurement = 0;
 
     self->linux_device = open(I2C_PORT_1, O_RDWR);
     if (self->linux_device < 0)
@@ -216,7 +232,8 @@ bme68x_init_type(BMEObject *self, PyObject *args, PyObject *kwds)
         PyErr_SetString(bmeError, "Failed to open I2C bus");
         return -1;
     }
-    self->bme.intf_ptr = &(self->linux_device);
+    self->i2c_ctx.fd = self->linux_device;
+    self->bme.intf_ptr = &(self->i2c_ctx);
 
     Py_ssize_t size = PyTuple_Size(args);
     uint8_t i2c_addr = 0;
@@ -227,15 +244,13 @@ bme68x_init_type(BMEObject *self, PyObject *args, PyObject *kwds)
         self->debug_mode = 0;
         if (!PyArg_ParseTupleAndKeywords(args, kwds, "|b", kwlist1, &i2c_addr))
         {
-            close(self->linux_device);
-            self->linux_device = -1;
+            bme68x_close_i2c_handle(self);
             return -1;
         }
         if (ioctl(self->linux_device, I2C_SLAVE, i2c_addr) < 0)
         {
             perror("wrong I2C adress");
-            close(self->linux_device);
-            self->linux_device = -1;
+            bme68x_close_i2c_handle(self);
             PyErr_SetString(bmeError, "I2C device not found (check adress)");
             return -1;
         }
@@ -243,32 +258,32 @@ bme68x_init_type(BMEObject *self, PyObject *args, PyObject *kwds)
     case 2:
         if (!PyArg_ParseTupleAndKeywords(args, kwds, "|bb", kwlist2, &i2c_addr, &(self->debug_mode)))
         {
-            close(self->linux_device);
-            self->linux_device = -1;
+            bme68x_close_i2c_handle(self);
             return -1;
         }
         if (ioctl(self->linux_device, I2C_SLAVE, i2c_addr) < 0)
         {
             perror("wrong I2C adress");
-            close(self->linux_device);
-            self->linux_device = -1;
+            bme68x_close_i2c_handle(self);
             PyErr_SetString(bmeError, "I2C device not found (check adress)");
             return -1;
         }
         break;
     default:
         self->debug_mode = 0;
+        i2c_addr = BME68X_I2C_ADDR_LOW;
         if (ioctl(self->linux_device, I2C_SLAVE, BME68X_I2C_ADDR_LOW) < 0)
         {
+            i2c_addr = BME68X_I2C_ADDR_HIGH;
             if (ioctl(self->linux_device, I2C_SLAVE, BME68X_I2C_ADDR_HIGH) < 0)
             {
-                close(self->linux_device);
-                self->linux_device = -1;
+                bme68x_close_i2c_handle(self);
                 PyErr_SetString(bmeError, "Failed to open I2C device");
                 return -1;
             }
         }
     }
+    self->i2c_ctx.addr = i2c_addr;
     // Initialize BME68X sensor
     self->bme.intf = BME68X_I2C_INTF;
     self->bme.amb_temp = 25;
@@ -296,8 +311,7 @@ bme68x_init_type(BMEObject *self, PyObject *args, PyObject *kwds)
     else
     {
         perror("initialize BME68X");
-        close(self->linux_device);
-        self->linux_device = -1;
+        bme68x_close_i2c_handle(self);
         PyErr_SetString(bmeError, "Could not initialize BME68X");
         return -1;
     }
@@ -305,8 +319,7 @@ bme68x_init_type(BMEObject *self, PyObject *args, PyObject *kwds)
     self->rslt = bsec_init();
     if (self->rslt != BSEC_OK)
     {
-        close(self->linux_device);
-        self->linux_device = -1;
+        bme68x_close_i2c_handle(self);
         PyErr_SetString(bmeError, "Failed to initialize BSEC");
         return -1;
     }
@@ -543,29 +556,23 @@ static PyObject *bme_get_chip_id(BMEObject *self)
 
 static PyObject *bme_close_i2c(BMEObject *self)
 {
-    int rslt = 0;
-    if (self->linux_device >= 0)
-    {
-        rslt = close(self->linux_device);
-        self->linux_device = -1;
-    }
+    int rslt = bme68x_close_i2c_handle(self);
+    self->pending_bsec_measurement = 0;
     return Py_BuildValue("i", rslt);
 }
 
 static PyObject *bme_open_i2c(BMEObject *self, PyObject *args)
 {
-    if (self->linux_device >= 0)
-    {
-        close(self->linux_device);
-        self->linux_device = -1;
-    }
+    bme68x_close_i2c_handle(self);
+    self->pending_bsec_measurement = 0;
     self->linux_device = open(I2C_PORT_1, O_RDWR);
     if (self->linux_device < 0)
     {
         PyErr_SetString(bmeError, "Failed to open I2C bus");
         return (PyObject *)NULL;
     }
-    self->bme.intf_ptr = &(self->linux_device);
+    self->i2c_ctx.fd = self->linux_device;
+    self->bme.intf_ptr = &(self->i2c_ctx);
     Py_ssize_t size = PyTuple_Size(args);
     uint8_t i2c_addr = 0;
 
@@ -573,24 +580,22 @@ static PyObject *bme_open_i2c(BMEObject *self, PyObject *args)
     {
         if (!PyArg_ParseTuple(args, "b", &i2c_addr))
         {
-            close(self->linux_device);
-            self->linux_device = -1;
+            bme68x_close_i2c_handle(self);
             PyErr_SetString(bmeError, "Failed to parse I2C address");
             return (PyObject *)NULL;
         }
         else if (ioctl(self->linux_device, I2C_SLAVE, i2c_addr) < 0)
         {
-            close(self->linux_device);
-            self->linux_device = -1;
+            bme68x_close_i2c_handle(self);
             PyErr_SetString(bmeError, "Failed to open I2C address");
             return (PyObject *)NULL;
         }
+        self->i2c_ctx.addr = i2c_addr;
     }
     else
     {
         PyErr_SetString(bmeError, "Argument must be i2c_addr: int");
-        close(self->linux_device);
-        self->linux_device = -1;
+        bme68x_close_i2c_handle(self);
         return (PyObject *)NULL;
     }
 
@@ -1132,274 +1137,334 @@ static PyObject *bme_get_digital_nose_data(BMEObject *self)
     Py_RETURN_NONE;
 }
 
-static PyObject *bme_get_bsec_data(BMEObject *self)
+static int bme_trigger_bsec_measurement_internal(BMEObject *self)
 {
+    self->pending_bsec_measurement = 0;
+
     // Create Timestamp and wait until measurement has to be triggered
     int64_t time_stamp = pi3g_timestamp_ns();
-    // Check if bsec_sensor_controll needs to be called
-    if (time_stamp >= (int64_t)self->next_call)
+    // Check if bsec_sensor_control needs to be called
+    if (time_stamp < (int64_t)self->next_call)
     {
-        bsec_bme_settings_t sensor_settings;
+        return 0;
+    }
 
-        self->rslt = bsec_sensor_control(time_stamp, &sensor_settings);
-        if (self->debug_mode == 1 && self->rslt != BSEC_OK)
-        {
-            printf("BSEC SENSOR CONTROL RSLT %d\n", self->rslt);
-        }
-        self->next_call = sensor_settings.next_call;
+    bsec_bme_settings_t sensor_settings;
 
-        /* Configure sensor */
-        /* Set sensor configuration */
-        self->rslt = pi3g_set_conf(sensor_settings.humidity_oversampling, sensor_settings.pressure_oversampling, sensor_settings.temperature_oversampling, BME68X_FILTER_OFF, BME68X_ODR_NONE, &(self->conf), &(self->bme), self->debug_mode);
+    self->rslt = bsec_sensor_control(time_stamp, &sensor_settings);
+    if (self->debug_mode == 1 && self->rslt != BSEC_OK)
+    {
+        printf("BSEC SENSOR CONTROL RSLT %d\n", self->rslt);
+    }
+    self->next_call = sensor_settings.next_call;
+
+    /* Configure sensor */
+    /* Set sensor configuration */
+    self->rslt = pi3g_set_conf(sensor_settings.humidity_oversampling, sensor_settings.pressure_oversampling, sensor_settings.temperature_oversampling, BME68X_FILTER_OFF, BME68X_ODR_NONE, &(self->conf), &(self->bme), self->debug_mode);
+    if (self->rslt < 0)
+    {
+        PyErr_SetString(bmeError, "FAILED TO SET CONFIG");
+        return -1;
+    }
+
+    self->rslt = pi3g_set_heater_conf_fm(sensor_settings.run_gas, sensor_settings.heater_temperature, sensor_settings.heater_duration, &(self->heatr_conf), &(self->bme), self->debug_mode);
+    if (self->rslt < 0)
+    {
+        PyErr_SetString(bmeError, "FAILED TO SET HEATER CONFIG");
+        return -1;
+    }
+
+    // In case measurement has to be triggered
+    if (sensor_settings.trigger_measurement && sensor_settings.op_mode != BME68X_SLEEP_MODE)
+    {
+        /* Select the power mode */
+        self->op_mode = sensor_settings.op_mode;
+        self->rslt = bme68x_set_op_mode(self->op_mode, &(self->bme));
         if (self->rslt < 0)
         {
-            PyErr_SetString(bmeError, "FAILED TO SET CONFIG");
-            return NULL;
+            perror("set_op_mode");
+            PyErr_SetString(bmeError, "Failed to set BME68X operation mode");
+            return -1;
         }
 
-        self->rslt = pi3g_set_heater_conf_fm(sensor_settings.run_gas, sensor_settings.heater_temperature, sensor_settings.heater_duration, &(self->heatr_conf), &(self->bme), self->debug_mode);
-        if (self->rslt < 0)
+        self->del_period = bme68x_get_meas_dur(BME68X_FORCED_MODE, &(self->conf), &(self->bme)) + ((uint32_t)self->heatr_conf.heatr_dur * 1000U);
+        self->pending_bsec_timestamp = time_stamp;
+        self->pending_bsec_process_data = sensor_settings.process_data;
+        self->pending_bsec_measurement = 1;
+        return 1;
+    }
+
+    return 0;
+}
+
+static PyObject *bme_finish_bsec_measurement_internal(BMEObject *self)
+{
+    if (!self->pending_bsec_measurement)
+    {
+        Py_RETURN_NONE;
+    }
+
+    int64_t time_stamp = self->pending_bsec_timestamp;
+    int32_t process_data = self->pending_bsec_process_data;
+    self->pending_bsec_measurement = 0;
+
+    PyObject *bsec_data = PyDict_New();
+    if (bsec_data == NULL)
+    {
+        return NULL;
+    }
+
+    self->time_ms = pi3g_timestamp_ms();
+    self->n_fields = 0;
+    self->rslt = bme68x_get_data(self->op_mode, self->data, &(self->n_fields), &(self->bme));
+    if (self->rslt < 0)
+    {
+        perror("bme68x_get_data");
+        Py_DECREF(bsec_data);
+        PyErr_SetString(bmeError, "Failed to read BME68X data");
+        return NULL;
+    }
+
+    uint8_t check_meas_index = 1;
+
+    /* Check if rslt == BME68X_OK, report or handle if otherwise */
+    for (uint8_t i = 0; i < self->n_fields; i++)
+    {
+        if (self->data[i].status & BME68X_GASM_VALID_MSK)
         {
-            PyErr_SetString(bmeError, "FAILED TO SET HEATER CONFIG");
-            return NULL;
-        }
-        uint8_t check_meas_index = 1;
-
-        // In case measurement has to be triggered
-        if (sensor_settings.trigger_measurement && sensor_settings.op_mode != BME68X_SLEEP_MODE)
-        {
-            /* Select the power mode */
-            /* Must be set before writing the sensor configuration */
-            self->op_mode = sensor_settings.op_mode;
-            self->rslt = bme68x_set_op_mode(self->op_mode, &(self->bme));
-            if (self->rslt < 0)
+            /* Measurement index check to track the first valid sample after operation mode change */
+            if (check_meas_index)
             {
-                perror("set_op_mode");
-                PyErr_SetString(bmeError, "Failed to set BME68X operation mode");
-                return NULL;
-            }
-
-            PyObject *bsec_data = PyDict_New();
-            if (bsec_data == NULL)
-            {
-                return NULL;
-            }
-            self->del_period = bme68x_get_meas_dur(BME68X_FORCED_MODE, &(self->conf), &(self->bme)) + ((uint32_t)self->heatr_conf.heatr_dur * 1000U);
-            self->bme.delay_us(self->del_period, self->bme.intf_ptr);
-            self->time_ms = pi3g_timestamp_ms();
-
-            self->n_fields = 0;
-            self->rslt = bme68x_get_data(self->op_mode, self->data, &(self->n_fields), &(self->bme));
-            if (self->rslt < 0)
-            {
-                perror("bme68x_get_data");
-                Py_DECREF(bsec_data);
-                PyErr_SetString(bmeError, "Failed to read BME68X data");
-                return NULL;
-            }
-
-            /* Check if rslt == BME68X_OK, report or handle if otherwise */
-            for (uint8_t i = 0; i < self->n_fields; i++)
-            {
-                if (self->data[i].status & BME68X_GASM_VALID_MSK)
+                /* After changing the operation mode, Measurement index expected to be zero
+                * however with considering the data miss case as well, condition shall be checked less
+                * than last received measurement index */
+                if (self->last_meas_index == 0 || self->data[i].meas_index == 0 || self->data[i].meas_index < self->last_meas_index)
                 {
-                    /* Measurement index check to track the first valid sample after operation mode change */
-                    if (check_meas_index)
-                    {
-                        /* After changing the operation mode, Measurement index expected to be zero
-                        * however with considering the data miss case as well, condition shall be checked less
-                        * than last received measurement index */
-                        if (self->last_meas_index == 0 || self->data[i].meas_index == 0 || self->data[i].meas_index < self->last_meas_index)
-                        {
-                            check_meas_index = false;
-                        }
-                        else
-                        {
-                            continue; // Skip the invalid data samples or data from last duty cycle scan
-                        }
-                    }
-
-                    self->last_meas_index = self->data[i].meas_index;
-
-                    // We got valid data, time to bsec_do_steps
-                    uint8_t n_bsec_inputs = 0;
-                    bsec_input_t inputs[BSEC_MAX_PHYSICAL_SENSOR];
-
-                    // Read the data into bsec_input_t[]
-                    if (sensor_settings.process_data)
-                    {
-                        /* Pressure to be processed by BSEC */
-                        if (sensor_settings.process_data & BSEC_PROCESS_PRESSURE)
-                        {
-                            // printf("PRESSURE %f\n", self->data[i].pressure);
-                            /* Place presssure sample into input struct */
-                            inputs[n_bsec_inputs].sensor_id = BSEC_INPUT_PRESSURE;
-                            inputs[n_bsec_inputs].signal = self->data[i].pressure;
-                            inputs[n_bsec_inputs].time_stamp = time_stamp;
-                            n_bsec_inputs++;
-                        }
-                        /* Temperature to be processed by BSEC */
-                        if (sensor_settings.process_data & BSEC_PROCESS_TEMPERATURE)
-                        {
-                            // printf("TEMPERATURE %f\n", self->data[i].temperature);
-                            /* Place temperature sample into input struct */
-                            inputs[n_bsec_inputs].sensor_id = BSEC_INPUT_TEMPERATURE;
-#ifdef BME68X_FLOAT_POINT_COMPENSATION
-                            inputs[n_bsec_inputs].signal = self->data[i].temperature;
-#else
-                            inputs[n_bsec_inputs].signal = self->data[i].temperature / 100.0f;
-#endif
-                            inputs[n_bsec_inputs].time_stamp = time_stamp;
-                            n_bsec_inputs++;
-
-                            /* Also add optional heatsource input which will be subtracted from the temperature reading to 
-                            * compensate for device-specific self-heating (supported in BSEC IAQ solution)*/
-                            inputs[n_bsec_inputs].sensor_id = BSEC_INPUT_HEATSOURCE;
-                            inputs[n_bsec_inputs].signal = self->temp_offset;
-                            inputs[n_bsec_inputs].time_stamp = time_stamp;
-                            n_bsec_inputs++;
-                        }
-                        /* Humidity to be processed by BSEC */
-                        if (sensor_settings.process_data & BSEC_PROCESS_HUMIDITY)
-                        {
-                            // printf("HUMIDITY %f\n",self->data[i].humidity);
-                            /* Place humidity sample into input struct */
-                            inputs[n_bsec_inputs].sensor_id = BSEC_INPUT_HUMIDITY;
-#ifdef BME68X_FLOAT_POINT_COMPENSATION
-                            inputs[n_bsec_inputs].signal = self->data[i].humidity;
-#else
-                            inputs[n_bsec_inputs].signal = self->data[i].humidity / 1000.0f;
-#endif
-                            inputs[n_bsec_inputs].time_stamp = time_stamp;
-                            n_bsec_inputs++;
-                        }
-                        /* Gas to be processed by BSEC */
-                        if (sensor_settings.process_data & BSEC_PROCESS_GAS)
-                        {
-                            // printf("GAS_RESISTANCE %f\n", self->data[i].gas_resistance);
-                            /* Check whether gas_valid flag is set */
-                            if (self->data[i].status & BME68X_GASM_VALID_MSK)
-                            {
-                                /* Place sample into input struct */
-                                inputs[n_bsec_inputs].sensor_id = BSEC_INPUT_GASRESISTOR;
-                                inputs[n_bsec_inputs].signal = self->data[i].gas_resistance;
-                                inputs[n_bsec_inputs].time_stamp = time_stamp;
-                                n_bsec_inputs++;
-                            }
-                        }
-                        /* Profile part */
-                        if (self->op_mode == BME68X_PARALLEL_MODE || self->op_mode == BME68X_SEQUENTIAL_MODE)
-                        {
-                            // printf("PROFILE_PART %d\n", self->data[i].gas_index);
-                            inputs[n_bsec_inputs].sensor_id = BSEC_INPUT_PROFILE_PART;
-                            inputs[n_bsec_inputs].signal = self->data[i].gas_index;
-                            inputs[n_bsec_inputs].time_stamp = time_stamp;
-                            n_bsec_inputs++;
-                        }
-                    }
-                    bsec_output_t bsec_outputs[BSEC_NUMBER_OUTPUTS];
-                    uint8_t n_output = BSEC_NUMBER_OUTPUTS;
-
-                    self->rslt = bsec_do_steps(inputs, n_bsec_inputs, bsec_outputs, &n_output);
-                    if (self->rslt != BSEC_OK)
-                    {
-                        printf("BSEC DO STEPS ERROR %d\nAT PROFILE PART %d\n", self->rslt, self->data[i].gas_index);
-                        Py_DECREF(bsec_data);
-                        PyErr_SetString(bmeError, "BSEC Failed to process data");
-                        return NULL;
-                    }
-                    else
-                    {
-                        // Read processed data into python Dict pydata
-                        /* Iterate through the outputs and extract the relevant ones. */
-                        uint8_t updated_amb_temp = 0;
-                        self->sample_count++;
-                        DICT_SET_ITEM(bsec_data, "sample_nr", Py_BuildValue("i", self->sample_count));
-                        DICT_SET_ITEM(bsec_data, "timestamp", Py_BuildValue("L", time_stamp));
-                        for (uint8_t index = 0; index < n_output; index++)
-                        {
-                            switch (bsec_outputs[index].sensor_id)
-                            {
-                            case BSEC_OUTPUT_STABILIZATION_STATUS:
-                                DICT_SET_ITEM(bsec_data, "stabilization_status", Py_BuildValue("i", bsec_outputs[index].signal));
-                                break;
-                            case BSEC_OUTPUT_RUN_IN_STATUS:
-                                DICT_SET_ITEM(bsec_data, "run_in_status", Py_BuildValue("i", bsec_outputs[index].signal));
-                                break;
-                            case BSEC_OUTPUT_IAQ:
-                                DICT_SET_ITEM(bsec_data, "iaq", Py_BuildValue("d", bsec_outputs[index].signal));
-                                DICT_SET_ITEM(bsec_data, "iaq_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
-                                break;
-                            case BSEC_OUTPUT_STATIC_IAQ:
-                                DICT_SET_ITEM(bsec_data, "static_iaq", Py_BuildValue("d", bsec_outputs[index].signal));
-                                DICT_SET_ITEM(bsec_data, "static_iaq_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
-                                break;
-                            case BSEC_OUTPUT_CO2_EQUIVALENT:
-                                DICT_SET_ITEM(bsec_data, "co2_equivalent", Py_BuildValue("d", bsec_outputs[index].signal));
-                                DICT_SET_ITEM(bsec_data, "co2_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
-                                break;
-                            case BSEC_OUTPUT_BREATH_VOC_EQUIVALENT:
-                                DICT_SET_ITEM(bsec_data, "breath_voc_equivalent", Py_BuildValue("d", bsec_outputs[index].signal));
-                                DICT_SET_ITEM(bsec_data, "breath_voc_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
-                                break;
-                            case BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_TEMPERATURE:
-                                DICT_SET_ITEM(bsec_data, "temperature", Py_BuildValue("d", bsec_outputs[index].signal));
-                                self->bme.amb_temp = clamp_amb_temp(bsec_outputs[index].signal);
-                                updated_amb_temp = 1;
-                                break;
-                            case BSEC_OUTPUT_RAW_PRESSURE:
-                                DICT_SET_ITEM(bsec_data, "raw_pressure", Py_BuildValue("d", bsec_outputs[index].signal));
-                                break;
-                            case BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_HUMIDITY:
-                                DICT_SET_ITEM(bsec_data, "humidity", Py_BuildValue("d", bsec_outputs[index].signal));
-                                break;
-                            case BSEC_OUTPUT_RAW_GAS:
-                                DICT_SET_ITEM(bsec_data, "raw_gas", Py_BuildValue("d", bsec_outputs[index].signal));
-                                break;
-                            case BSEC_OUTPUT_RAW_TEMPERATURE:
-                                DICT_SET_ITEM(bsec_data, "raw_temperature", Py_BuildValue("d", bsec_outputs[index].signal));
-                                break;
-                            case BSEC_OUTPUT_RAW_HUMIDITY:
-                                DICT_SET_ITEM(bsec_data, "raw_humidity", Py_BuildValue("d", bsec_outputs[index].signal));
-                                break;
-                            case BSEC_OUTPUT_GAS_PERCENTAGE:
-                                DICT_SET_ITEM(bsec_data, "gas_percentage", Py_BuildValue("d", bsec_outputs[index].signal));
-                                DICT_SET_ITEM(bsec_data, "gas_percentage_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
-                                break;
-                            case BSEC_OUTPUT_RAW_GAS_INDEX:
-                                DICT_SET_ITEM(bsec_data, "raw_gas_index", Py_BuildValue("d", bsec_outputs[index].signal));
-                                break;
-                            case BSEC_OUTPUT_GAS_ESTIMATE_1:
-                                DICT_SET_ITEM(bsec_data, "gas_estimate_1", Py_BuildValue("d", bsec_outputs[index].signal));
-                                DICT_SET_ITEM(bsec_data, "gas_estimate_1_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
-                                break;
-                            case BSEC_OUTPUT_GAS_ESTIMATE_2:
-                                DICT_SET_ITEM(bsec_data, "gas_estimate_2", Py_BuildValue("d", bsec_outputs[index].signal));
-                                DICT_SET_ITEM(bsec_data, "gas_estimate_2_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
-                                break;
-                            case BSEC_OUTPUT_GAS_ESTIMATE_3:
-                                DICT_SET_ITEM(bsec_data, "gas_estimate_3", Py_BuildValue("d", bsec_outputs[index].signal));
-                                DICT_SET_ITEM(bsec_data, "gas_estimate_3_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
-                                break;
-                            case BSEC_OUTPUT_GAS_ESTIMATE_4:
-                                DICT_SET_ITEM(bsec_data, "gas_estimate_4", Py_BuildValue("d", bsec_outputs[index].signal));
-                                DICT_SET_ITEM(bsec_data, "gas_estimate_4_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
-                                break;
-                            default:
-                                continue;
-                            }
-                        }
-                        if (!updated_amb_temp)
-                        {
-                            self->bme.amb_temp = clamp_amb_temp(self->data[i].temperature - self->temp_offset);
-                        }
-                    }
+                    check_meas_index = false;
+                }
+                else
+                {
+                    continue; // Skip the invalid data samples or data from last duty cycle scan
                 }
             }
-            return bsec_data;
+
+            self->last_meas_index = self->data[i].meas_index;
+
+            // We got valid data, time to bsec_do_steps
+            uint8_t n_bsec_inputs = 0;
+            bsec_input_t inputs[BSEC_MAX_PHYSICAL_SENSOR];
+
+            // Read the data into bsec_input_t[]
+            if (process_data)
+            {
+                /* Pressure to be processed by BSEC */
+                if (process_data & BSEC_PROCESS_PRESSURE)
+                {
+                    // printf("PRESSURE %f\n", self->data[i].pressure);
+                    /* Place presssure sample into input struct */
+                    inputs[n_bsec_inputs].sensor_id = BSEC_INPUT_PRESSURE;
+                    inputs[n_bsec_inputs].signal = self->data[i].pressure;
+                    inputs[n_bsec_inputs].time_stamp = time_stamp;
+                    n_bsec_inputs++;
+                }
+                /* Temperature to be processed by BSEC */
+                if (process_data & BSEC_PROCESS_TEMPERATURE)
+                {
+                    // printf("TEMPERATURE %f\n", self->data[i].temperature);
+                    /* Place temperature sample into input struct */
+                    inputs[n_bsec_inputs].sensor_id = BSEC_INPUT_TEMPERATURE;
+#ifdef BME68X_FLOAT_POINT_COMPENSATION
+                    inputs[n_bsec_inputs].signal = self->data[i].temperature;
+#else
+                    inputs[n_bsec_inputs].signal = self->data[i].temperature / 100.0f;
+#endif
+                    inputs[n_bsec_inputs].time_stamp = time_stamp;
+                    n_bsec_inputs++;
+
+                    /* Also add optional heatsource input which will be subtracted from the temperature reading to
+                    * compensate for device-specific self-heating (supported in BSEC IAQ solution)*/
+                    inputs[n_bsec_inputs].sensor_id = BSEC_INPUT_HEATSOURCE;
+                    inputs[n_bsec_inputs].signal = self->temp_offset;
+                    inputs[n_bsec_inputs].time_stamp = time_stamp;
+                    n_bsec_inputs++;
+                }
+                /* Humidity to be processed by BSEC */
+                if (process_data & BSEC_PROCESS_HUMIDITY)
+                {
+                    // printf("HUMIDITY %f\n",self->data[i].humidity);
+                    /* Place humidity sample into input struct */
+                    inputs[n_bsec_inputs].sensor_id = BSEC_INPUT_HUMIDITY;
+#ifdef BME68X_FLOAT_POINT_COMPENSATION
+                    inputs[n_bsec_inputs].signal = self->data[i].humidity;
+#else
+                    inputs[n_bsec_inputs].signal = self->data[i].humidity / 1000.0f;
+#endif
+                    inputs[n_bsec_inputs].time_stamp = time_stamp;
+                    n_bsec_inputs++;
+                }
+                /* Gas to be processed by BSEC */
+                if (process_data & BSEC_PROCESS_GAS)
+                {
+                    // printf("GAS_RESISTANCE %f\n", self->data[i].gas_resistance);
+                    /* Check whether gas_valid flag is set */
+                    if (self->data[i].status & BME68X_GASM_VALID_MSK)
+                    {
+                        /* Place sample into input struct */
+                        inputs[n_bsec_inputs].sensor_id = BSEC_INPUT_GASRESISTOR;
+                        inputs[n_bsec_inputs].signal = self->data[i].gas_resistance;
+                        inputs[n_bsec_inputs].time_stamp = time_stamp;
+                        n_bsec_inputs++;
+                    }
+                }
+                /* Profile part */
+                if (self->op_mode == BME68X_PARALLEL_MODE || self->op_mode == BME68X_SEQUENTIAL_MODE)
+                {
+                    // printf("PROFILE_PART %d\n", self->data[i].gas_index);
+                    inputs[n_bsec_inputs].sensor_id = BSEC_INPUT_PROFILE_PART;
+                    inputs[n_bsec_inputs].signal = self->data[i].gas_index;
+                    inputs[n_bsec_inputs].time_stamp = time_stamp;
+                    n_bsec_inputs++;
+                }
+            }
+            bsec_output_t bsec_outputs[BSEC_NUMBER_OUTPUTS];
+            uint8_t n_output = BSEC_NUMBER_OUTPUTS;
+
+            self->rslt = bsec_do_steps(inputs, n_bsec_inputs, bsec_outputs, &n_output);
+            if (self->rslt != BSEC_OK)
+            {
+                printf("BSEC DO STEPS ERROR %d\nAT PROFILE PART %d\n", self->rslt, self->data[i].gas_index);
+                Py_DECREF(bsec_data);
+                PyErr_SetString(bmeError, "BSEC Failed to process data");
+                return NULL;
+            }
+            else
+            {
+                // Read processed data into python Dict pydata
+                /* Iterate through the outputs and extract the relevant ones. */
+                uint8_t updated_amb_temp = 0;
+                self->sample_count++;
+                DICT_SET_ITEM(bsec_data, "sample_nr", Py_BuildValue("i", self->sample_count));
+                DICT_SET_ITEM(bsec_data, "timestamp", Py_BuildValue("L", time_stamp));
+                for (uint8_t index = 0; index < n_output; index++)
+                {
+                    switch (bsec_outputs[index].sensor_id)
+                    {
+                    case BSEC_OUTPUT_STABILIZATION_STATUS:
+                        DICT_SET_ITEM(bsec_data, "stabilization_status", Py_BuildValue("i", bsec_outputs[index].signal));
+                        break;
+                    case BSEC_OUTPUT_RUN_IN_STATUS:
+                        DICT_SET_ITEM(bsec_data, "run_in_status", Py_BuildValue("i", bsec_outputs[index].signal));
+                        break;
+                    case BSEC_OUTPUT_IAQ:
+                        DICT_SET_ITEM(bsec_data, "iaq", Py_BuildValue("d", bsec_outputs[index].signal));
+                        DICT_SET_ITEM(bsec_data, "iaq_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
+                        break;
+                    case BSEC_OUTPUT_STATIC_IAQ:
+                        DICT_SET_ITEM(bsec_data, "static_iaq", Py_BuildValue("d", bsec_outputs[index].signal));
+                        DICT_SET_ITEM(bsec_data, "static_iaq_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
+                        break;
+                    case BSEC_OUTPUT_CO2_EQUIVALENT:
+                        DICT_SET_ITEM(bsec_data, "co2_equivalent", Py_BuildValue("d", bsec_outputs[index].signal));
+                        DICT_SET_ITEM(bsec_data, "co2_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
+                        break;
+                    case BSEC_OUTPUT_BREATH_VOC_EQUIVALENT:
+                        DICT_SET_ITEM(bsec_data, "breath_voc_equivalent", Py_BuildValue("d", bsec_outputs[index].signal));
+                        DICT_SET_ITEM(bsec_data, "breath_voc_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
+                        break;
+                    case BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_TEMPERATURE:
+                        DICT_SET_ITEM(bsec_data, "temperature", Py_BuildValue("d", bsec_outputs[index].signal));
+                        self->bme.amb_temp = clamp_amb_temp(bsec_outputs[index].signal);
+                        updated_amb_temp = 1;
+                        break;
+                    case BSEC_OUTPUT_RAW_PRESSURE:
+                        DICT_SET_ITEM(bsec_data, "raw_pressure", Py_BuildValue("d", bsec_outputs[index].signal));
+                        break;
+                    case BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_HUMIDITY:
+                        DICT_SET_ITEM(bsec_data, "humidity", Py_BuildValue("d", bsec_outputs[index].signal));
+                        break;
+                    case BSEC_OUTPUT_RAW_GAS:
+                        DICT_SET_ITEM(bsec_data, "raw_gas", Py_BuildValue("d", bsec_outputs[index].signal));
+                        break;
+                    case BSEC_OUTPUT_RAW_TEMPERATURE:
+                        DICT_SET_ITEM(bsec_data, "raw_temperature", Py_BuildValue("d", bsec_outputs[index].signal));
+                        break;
+                    case BSEC_OUTPUT_RAW_HUMIDITY:
+                        DICT_SET_ITEM(bsec_data, "raw_humidity", Py_BuildValue("d", bsec_outputs[index].signal));
+                        break;
+                    case BSEC_OUTPUT_GAS_PERCENTAGE:
+                        DICT_SET_ITEM(bsec_data, "gas_percentage", Py_BuildValue("d", bsec_outputs[index].signal));
+                        DICT_SET_ITEM(bsec_data, "gas_percentage_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
+                        break;
+                    case BSEC_OUTPUT_RAW_GAS_INDEX:
+                        DICT_SET_ITEM(bsec_data, "raw_gas_index", Py_BuildValue("d", bsec_outputs[index].signal));
+                        break;
+                    case BSEC_OUTPUT_GAS_ESTIMATE_1:
+                        DICT_SET_ITEM(bsec_data, "gas_estimate_1", Py_BuildValue("d", bsec_outputs[index].signal));
+                        DICT_SET_ITEM(bsec_data, "gas_estimate_1_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
+                        break;
+                    case BSEC_OUTPUT_GAS_ESTIMATE_2:
+                        DICT_SET_ITEM(bsec_data, "gas_estimate_2", Py_BuildValue("d", bsec_outputs[index].signal));
+                        DICT_SET_ITEM(bsec_data, "gas_estimate_2_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
+                        break;
+                    case BSEC_OUTPUT_GAS_ESTIMATE_3:
+                        DICT_SET_ITEM(bsec_data, "gas_estimate_3", Py_BuildValue("d", bsec_outputs[index].signal));
+                        DICT_SET_ITEM(bsec_data, "gas_estimate_3_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
+                        break;
+                    case BSEC_OUTPUT_GAS_ESTIMATE_4:
+                        DICT_SET_ITEM(bsec_data, "gas_estimate_4", Py_BuildValue("d", bsec_outputs[index].signal));
+                        DICT_SET_ITEM(bsec_data, "gas_estimate_4_accuracy", Py_BuildValue("i", bsec_outputs[index].accuracy));
+                        break;
+                    default:
+                        continue;
+                    }
+                }
+                if (!updated_amb_temp)
+                {
+                    self->bme.amb_temp = clamp_amb_temp(self->data[i].temperature - self->temp_offset);
+                }
+            }
         }
     }
-    Py_RETURN_NONE;
+    return bsec_data;
+}
+
+static PyObject *bme_trigger_bsec_measurement(BMEObject *self)
+{
+    int triggered = bme_trigger_bsec_measurement_internal(self);
+    if (triggered < 0)
+    {
+        return NULL;
+    }
+    if (triggered == 0)
+    {
+        Py_RETURN_NONE;
+    }
+    return PyLong_FromUnsignedLong((unsigned long)self->del_period);
+}
+
+static PyObject *bme_finish_bsec_measurement(BMEObject *self)
+{
+    return bme_finish_bsec_measurement_internal(self);
+}
+
+static PyObject *bme_get_bsec_data(BMEObject *self)
+{
+    int triggered = bme_trigger_bsec_measurement_internal(self);
+    if (triggered < 0)
+    {
+        return NULL;
+    }
+    if (triggered == 0)
+    {
+        Py_RETURN_NONE;
+    }
+
+    uint32_t delay_us = self->del_period;
+    Py_BEGIN_ALLOW_THREADS
+    self->bme.delay_us(delay_us, self->bme.intf_ptr);
+    Py_END_ALLOW_THREADS
+
+    return bme_finish_bsec_measurement_internal(self);
 }
 
 static PyObject *bme_get_bsec_version(BMEObject *self)
@@ -1711,6 +1776,8 @@ static PyMethodDef bme68x_methods[] = {
     {"get_bsec_version", (PyCFunction)bme_get_bsec_version, METH_NOARGS, "Return the BSEC version as string"},
     {"get_digital_nose_data", (PyCFunction)bme_get_digital_nose_data, METH_NOARGS, "Measure Gas Estimates"},
     {"get_bsec_data", (PyCFunction)bme_get_bsec_data, METH_NOARGS, "Measure and read data from the BME68x sensor with BSEC"},
+    {"trigger_bsec_measurement", (PyCFunction)bme_trigger_bsec_measurement, METH_NOARGS, "Configure and trigger a forced-mode BSEC measurement, returning required delay in microseconds or None"},
+    {"finish_bsec_measurement", (PyCFunction)bme_finish_bsec_measurement, METH_NOARGS, "Read data from a previously triggered BSEC measurement and run BSEC processing"},
     {"get_bsec_conf", (PyCFunction)bme_get_bsec_conf, METH_NOARGS, "Get BSEC config as config integer array"},
     {"set_bsec_conf", (PyCFunction)bme_set_bsec_conf, METH_VARARGS, "Set BSEC config from config integer array"},
     {"get_bsec_state", (PyCFunction)bme_get_bsec_state, METH_NOARGS, "Get BSEC state"},

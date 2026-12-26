@@ -18,18 +18,18 @@ import fcntl
 import json
 import logging
 import os
-import tempfile
+from collections.abc import Callable, Mapping
 from time import monotonic
-from typing import Any, Callable, Mapping
+from typing import Any
 
 import httpx
 
 CREDENTIALS_FILENAME = "api_credentials.json"
 LOCK_FILENAME = "api_credentials.lock"
 BME688_STATE_FILENAME = "bme688_state.txt"
-PROTECTED_DATA_FILES = frozenset(
-    {CREDENTIALS_FILENAME, LOCK_FILENAME, BME688_STATE_FILENAME}
-)
+CALIBRATION_DIRNAME = "calibration"
+PROTECTED_DATA_FILES = frozenset({CREDENTIALS_FILENAME, LOCK_FILENAME, BME688_STATE_FILENAME})
+PROTECTED_DATA_DIRS = frozenset({CALIBRATION_DIRNAME})
 
 ENROLL_PATH = "/api/auth/enroll"
 DEFAULT_TIMEOUT_SECONDS = 15.0
@@ -82,7 +82,7 @@ class DeviceKeyManager:
         if not os.path.isfile(path):
             return None
         try:
-            with open(path, "r", encoding="utf-8") as handle:
+            with open(path, encoding="utf-8") as handle:
                 payload = json.load(handle)
         except (OSError, ValueError) as exc:
             logging.warning(
@@ -109,30 +109,21 @@ class DeviceKeyManager:
         if not clean_key:
             raise ValueError("api_key must not be empty")
 
-        os.makedirs(self.data_dir, exist_ok=True)
         record: dict[str, Any] = {"apiKey": clean_key}
         if balena_uuid:
             record["balena_uuid"] = balena_uuid
         if device_id:
             record["deviceID"] = device_id
 
-        fd, temp_path = tempfile.mkstemp(
-            prefix=".api_credentials.", suffix=".tmp", dir=self.data_dir
+        # Import lazily because helpers/__init__.py imports DeviceKeyManager at module load.
+        from helpers.atomic_io import atomic_write_text
+
+        atomic_write_text(
+            self.credentials_path,
+            json.dumps(record),
+            prefix=".api_credentials.",
+            mode=0o600,
         )
-        try:
-            os.chmod(temp_path, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(record, handle)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp_path, self.credentials_path)
-            os.chmod(self.credentials_path, 0o600)
-        except Exception:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
-            raise
 
     def get_existing_key(self) -> str | None:
         env_key = (self._source_env().get(FASTAPI_KEY_VARIABLE) or "").strip()

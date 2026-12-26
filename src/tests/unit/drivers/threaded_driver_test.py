@@ -93,3 +93,44 @@ def test_run_calls_kill_when_measure_raises_keyboard_interrupt():
     assert driver.kill_calls == 1
     kill_spy.assert_called_once_with()
     sleep_mock.assert_not_called()
+
+
+def test_sigterm_handlers_raise_keyboard_interrupt_and_shutdown_controller():
+    import signal
+
+    import pytest
+
+    import main as firmware_main
+    from drivers.ThreadedDriver import _handle_sigterm as driver_handle_sigterm
+
+    with pytest.raises(KeyboardInterrupt):
+        driver_handle_sigterm(signal.SIGTERM, None)
+
+    with pytest.raises(KeyboardInterrupt):
+        firmware_main._handle_sigterm(signal.SIGTERM, None)
+
+    class FakeController:
+        def __init__(self):
+            self.kill_calls = 0
+
+        def handleCallbacks(self):
+            firmware_main._handle_sigterm(signal.SIGTERM, None)
+
+        def kill(self):
+            self.kill_calls += 1
+
+    fake_controller = FakeController()
+    registered = {}
+
+    def fake_signal(sig, handler):
+        registered[sig] = handler
+
+    with (
+        patch.object(firmware_main.os, "chdir"),
+        patch.object(firmware_main.signal, "signal", side_effect=fake_signal),
+        patch.object(firmware_main, "MainController", return_value=fake_controller),
+    ):
+        firmware_main.main()
+
+    assert registered[signal.SIGTERM] is firmware_main._handle_sigterm
+    assert fake_controller.kill_calls == 1

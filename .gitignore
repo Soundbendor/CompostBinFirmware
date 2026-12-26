@@ -1,5 +1,6 @@
 # Folders
 __pycache__/
+.ruff_cache/
 venv/
 .env
 logs

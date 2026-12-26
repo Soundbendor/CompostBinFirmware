@@ -217,3 +217,53 @@ def test_constructor_logs_uninitialized_processes(caplog):
     assert manager.allProcsInitialized is False
     assert "The following proccesses failed to initialize" in caplog.text
     assert "FakeSensor" in caplog.text
+
+
+def test_kill_terminates_live_processes_and_escalates_stubborn_worker():
+    import signal
+
+    class LiveFakeProc(FakeThreadedDriver):
+        def __init__(self, driver, data, *, stays_alive: bool, pid: int):
+            super().__init__(driver, data)
+            self.pid = pid
+            self.stays_alive = stays_alive
+            self.alive = True
+            self.terminated = False
+            self.join_timeouts = []
+
+        def is_alive(self):
+            return self.alive
+
+        def terminate(self):
+            self.terminated = True
+
+        def join(self, timeout=None):
+            self.join_timeouts.append(timeout)
+            if not self.stays_alive:
+                self.alive = False
+
+    sensor_a = FakeSensor(module_name="GracefulSensor")
+    sensor_b = FakeSensor(module_name="StubbornSensor")
+    created = []
+
+    def factory(driver, data):
+        stays_alive = driver.moduleName == "StubbornSensor"
+        pid = 1001 if not stays_alive else 1002
+        proc = LiveFakeProc(driver, data, stays_alive=stays_alive, pid=pid)
+        created.append(proc)
+        return proc
+
+    with patch("drivers.DriverManager.ThreadedDriver", side_effect=factory):
+        manager = DriverManager(sensor_a, sensor_b)
+
+    with patch("drivers.DriverManager.os.kill") as os_kill_mock:
+        manager.kill()
+
+    graceful, stubborn = created
+    assert graceful.kill_called
+    assert graceful.terminated
+    assert stubborn.kill_called
+    assert stubborn.terminated
+    assert graceful.join_timeouts == [2.0]
+    assert stubborn.join_timeouts == [2.0, 0.5]
+    os_kill_mock.assert_called_once_with(1002, signal.SIGKILL)
