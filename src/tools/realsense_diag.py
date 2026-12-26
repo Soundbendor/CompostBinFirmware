@@ -1,157 +1,173 @@
 #!/usr/bin/env python3
-"""Database-free RealSense D401/D405 depth-quality diagnostic and PLY preview CLI.
+"""Standalone 3D scan quality healthcheck for Intel RealSense D401/D405.
 
-Intended for authorized openBalena Local Mode bench validation (with main.py
-paused so /dev/spidev0.0 and the RealSense USB interface are free). Drives the
-SK6812 ring full white (0, 0, 0, 255), runs one 6-frame disparity-filtered
-capture, and prints central-ROI depth telemetry and vertex bounding boxes without
-creating any scan records or uploading to /api/scan.
+Intended for authorized bench/SSH validation with main.py stopped so
+/dev/spidev0.0 and the RealSense USB interface are free. Drives the SK6812 ring
+white, captures one filtered frameset, checks central-ROI depth fill rate and
+3D point-cloud completeness, and exits 0 (PASS) or 1 (FAIL) without writing
+files or uploading to /api/scan.
 
 Usage:
     PYTHONPATH=src python3 src/tools/realsense_diag.py
-    PYTHONPATH=src python3 src/tools/realsense_diag.py --export-ply /tmp/preview.ply
-    PYTHONPATH=src python3 src/tools/realsense_diag.py --json --no-led
+    PYTHONPATH=src python3 src/tools/realsense_diag.py --no-led --json
 """
 
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
 import json
 import logging
-from multiprocessing import Pipe
-from pathlib import Path
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from time import sleep
-from typing import Any, Iterator
+from typing import Any
 
 import numpy as np
 
 from helpers.realsense_geometry import (
     CAPTURE_LOW_FILL_WARNING_RATIO,
+    DEFAULT_AE_ROI_FRACTION,
     DEFAULT_MAX_DEPTH_M,
-    DEFAULT_MAX_EDGE_M,
     DEFAULT_MIN_DEPTH_M,
-    DepthTelemetry,
-    build_and_write_binary_ply,
-    center_vertices_for_display,
+    build_point_cloud,
     compute_depth_telemetry,
 )
 
 
-def compute_vertex_bbox_summary(
+@dataclass(frozen=True)
+class ScanHealth:
+    """Quality healthcheck summary for one captured RealSense 3D scan."""
+
+    passed: bool
+    valid_roi_ratio: float
+    median_depth_m: float | None
+    valid_pixel_count: int
+    roi_pixel_count: int
+    point_count: int
+    cloud_extents_m: tuple[float, float, float] | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation of this healthcheck."""
+        return {
+            "passed": self.passed,
+            "valid_roi_ratio": round(self.valid_roi_ratio, 4),
+            "median_depth_m": (
+                round(self.median_depth_m, 4) if self.median_depth_m is not None else None
+            ),
+            "valid_pixel_count": self.valid_pixel_count,
+            "roi_pixel_count": self.roi_pixel_count,
+            "point_count": self.point_count,
+            "cloud_extents_m": (
+                list(self.cloud_extents_m) if self.cloud_extents_m is not None else None
+            ),
+        }
+
+
+def evaluate_scan_health(
     vertices_hw3: np.ndarray,
+    color_rgb: np.ndarray,
+    filtered_depth_raw: np.ndarray,
+    depth_scale: float,
     *,
     min_depth_m: float = DEFAULT_MIN_DEPTH_M,
     max_depth_m: float = DEFAULT_MAX_DEPTH_M,
-) -> dict[str, Any]:
-    """Return ``[min, median, max]`` bounding box stats in camera and centered frames.
+    roi_fraction: float = DEFAULT_AE_ROI_FRACTION,
+    bin_radius_m: float | None = None,
+    xy_bounds_m: tuple[float, float, float, float] | None = None,
+) -> ScanHealth:
+    """Evaluate 3D scan quality from one captured RealSense frameset.
 
     Args:
         vertices_hw3: Camera-frame vertex grid of shape ``(H, W, 3)`` in meters.
-        min_depth_m: Lower bound of valid depth window in meters.
-        max_depth_m: Upper bound of valid depth window in meters.
+        color_rgb: Aligned uint8 RGB array of shape ``(H, W, 3)``.
+        filtered_depth_raw: 2D filtered depth image in raw sensor units.
+        depth_scale: Multiplicative factor converting ``filtered_depth_raw`` to meters.
+        min_depth_m: Minimum valid depth in meters.
+        max_depth_m: Maximum valid depth in meters.
+        roi_fraction: Central ROI width/height fraction for fill-rate telemetry.
+        bin_radius_m: Optional cylindrical XY wall-mask radius in meters.
+        xy_bounds_m: Optional rectangular ``(min_x, max_x, min_y, max_y)`` mask.
 
     Returns:
-        Dictionary containing valid vertex count and camera/centered bounding boxes.
+        ``ScanHealth`` summarizing ROI depth fill rate, median range, and 3D
+        point-cloud completeness. Passes when ``valid_roi_ratio >= 0.50`` and
+        ``point_count > 0``.
     """
-    verts = np.asarray(vertices_hw3, dtype=np.float64)
-    valid = (
-        np.isfinite(verts).all(axis=2)
-        & (verts[:, :, 2] >= min_depth_m)
-        & (verts[:, :, 2] <= max_depth_m)
+    telemetry = compute_depth_telemetry(
+        filtered_depth_raw,
+        depth_scale=depth_scale,
+        min_depth_m=min_depth_m,
+        max_depth_m=max_depth_m,
+        roi_fraction=roi_fraction,
     )
-    if not np.any(valid):
-        return {"valid_vertices": 0, "camera_bbox": None, "centered_bbox": None}
+    cloud = build_point_cloud(
+        vertices_hw3,
+        color_rgb,
+        min_depth_m=min_depth_m,
+        max_depth_m=max_depth_m,
+        bin_radius_m=bin_radius_m,
+        xy_bounds_m=xy_bounds_m,
+    )
 
-    cam_pts = verts[valid]
-    centered = center_vertices_for_display(verts, valid_mask=valid)
-    centered_pts = centered[valid]
+    point_count = len(cloud.vertices)
+    raw_extents = cloud.extents if point_count > 0 else None
+    extents = (
+        (
+            round(float(raw_extents[0]), 4),
+            round(float(raw_extents[1]), 4),
+            round(float(raw_extents[2]), 4),
+        )
+        if raw_extents is not None
+        else None
+    )
 
-    def _stats(pts: np.ndarray) -> dict[str, list[float]]:
-        return {
-            "min": [round(float(v), 5) for v in np.min(pts, axis=0)],
-            "median": [round(float(v), 5) for v in np.median(pts, axis=0)],
-            "max": [round(float(v), 5) for v in np.max(pts, axis=0)],
-        }
+    passed = (
+        telemetry.valid_roi_ratio >= CAPTURE_LOW_FILL_WARNING_RATIO and point_count > 0
+    )
+    return ScanHealth(
+        passed=passed,
+        valid_roi_ratio=telemetry.valid_roi_ratio,
+        median_depth_m=telemetry.median_depth_m,
+        valid_pixel_count=telemetry.valid_pixel_count,
+        roi_pixel_count=telemetry.roi_pixel_count,
+        point_count=point_count,
+        cloud_extents_m=extents,
+    )
 
-    return {
-        "valid_vertices": int(len(cam_pts)),
-        "camera_bbox": _stats(cam_pts),
-        "centered_bbox": _stats(centered_pts),
-    }
 
-
-def build_diagnostic_report(
-    telemetry: DepthTelemetry,
-    bbox_summary: dict[str, Any],
-    *,
-    ply_path: Path | None = None,
-) -> dict[str, Any]:
-    """Assemble a JSON-serializable summary of a depth-quality diagnostic capture.
+def format_health_report(health: ScanHealth) -> str:
+    """Render a compact terminal healthcheck summary for bench inspection.
 
     Args:
-        telemetry: Central-ROI fill-rate and median depth summary.
-        bbox_summary: Output of ``compute_vertex_bbox_summary``.
-        ply_path: Optional exported binary PLY preview path.
+        health: Result returned by ``evaluate_scan_health``.
 
     Returns:
-        JSON-serializable report dictionary.
+        Human-readable multi-line healthcheck report.
     """
-    passed = telemetry.valid_roi_ratio >= CAPTURE_LOW_FILL_WARNING_RATIO
-    return {
-        "passed": passed,
-        "metrics": {
-            "valid_roi_ratio": round(float(telemetry.valid_roi_ratio), 4),
-            "median_depth_m": (
-                round(float(telemetry.median_depth_m), 5)
-                if telemetry.median_depth_m is not None
-                else None
-            ),
-            "valid_pixel_count": int(telemetry.valid_pixel_count),
-            "roi_pixel_count": int(telemetry.roi_pixel_count),
-        },
-        "bbox": bbox_summary,
-        "exported_ply_path": str(ply_path) if ply_path is not None else None,
-    }
-
-
-def format_human_report(report: dict[str, Any]) -> str:
-    """Render a readable terminal report for bench inspection.
-
-    Args:
-        report: Dictionary returned by ``build_diagnostic_report``.
-
-    Returns:
-        Formatted multi-line string.
-    """
-    status = "PASS" if report["passed"] else "FAIL"
-    m = report["metrics"]
-    median_str = (
-        f"{m['median_depth_m']:.5f} m" if m["median_depth_m"] is not None else "n/a"
+    status = "PASS" if health.passed else "FAIL"
+    fill_ok = health.valid_roi_ratio >= CAPTURE_LOW_FILL_WARNING_RATIO
+    cloud_ok = health.point_count > 0
+    median_str = f"{health.median_depth_m:.3f} m" if health.median_depth_m is not None else "n/a"
+    extents_str = (
+        f"X={health.cloud_extents_m[0]:.3f} m, Y={health.cloud_extents_m[1]:.3f} m, Z={health.cloud_extents_m[2]:.3f} m"
+        if health.cloud_extents_m is not None
+        else "n/a"
     )
-    lines = [
-        f"RealSense Depth Diagnostic: {status}",
-        "-" * 52,
-        f"  valid_roi_ratio : {m['valid_roi_ratio']:.4f}  (target >= {CAPTURE_LOW_FILL_WARNING_RATIO:.2f})",
-        f"  median_depth_m  : {median_str}",
-        f"  valid_pixels    : {m['valid_pixel_count']}/{m['roi_pixel_count']}",
-    ]
-
-    bbox = report.get("bbox") or {}
-    lines.append(f"  valid_vertices  : {bbox.get('valid_vertices', 0)}")
-    for label, key in (
-        ("camera_bbox   (m)", "camera_bbox"),
-        ("centered_bbox (m)", "centered_bbox"),
-    ):
-        box = bbox.get(key)
-        if box:
-            lines.append(
-                f"  {label} : min={box['min']} median={box['median']} max={box['max']}"
-            )
-    if report.get("exported_ply_path"):
-        lines.append(f"  exported_ply    : {report['exported_ply_path']}")
-    return "\n".join(lines)
+    return "\n".join(
+        [
+            f"RealSense 3D Scan Healthcheck: {status}",
+            f"  roi_fill_rate   : {health.valid_roi_ratio * 100:.1f}% "
+            f"({health.valid_pixel_count}/{health.roi_pixel_count}, "
+            f"target >= {CAPTURE_LOW_FILL_WARNING_RATIO * 100:.0f}%) "
+            f"[{'PASS' if fill_ok else 'FAIL'}]",
+            f"  median_depth_m  : {median_str}",
+            f"  point_cloud     : {health.point_count} points "
+            f"[{'PASS' if cloud_ok else 'FAIL'}]",
+            f"  cloud_extents_m : {extents_str}",
+        ]
+    )
 
 
 @contextmanager
@@ -179,32 +195,14 @@ def _camera_leds_white(enabled: bool) -> Iterator[None]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for the RealSense diagnostic utility."""
+    """Parse CLI arguments for the RealSense 3D scan healthcheck."""
     parser = argparse.ArgumentParser(
-        description="RealSense D401/D405 depth-quality diagnostic & PLY preview CLI"
+        description="RealSense D401/D405 3D scan quality healthcheck"
     )
     parser.add_argument(
         "--no-led",
         action="store_true",
         help="Do not drive /dev/spidev0.0 LEDDriver white during capture",
-    )
-    parser.add_argument(
-        "--export-ply",
-        type=Path,
-        default=None,
-        help="Optional local path to export the median-centered binary .ply preview",
-    )
-    parser.add_argument(
-        "--warmup-frames",
-        type=int,
-        default=24,
-        help="Warmup frames to flush before temporal accumulation (default: 24)",
-    )
-    parser.add_argument(
-        "--capture-frames",
-        type=int,
-        default=6,
-        help="Consecutive framesets to push through the disparity filter chain (default: 6)",
     )
     parser.add_argument(
         "--json",
@@ -214,91 +212,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def run_diagnostic(args: argparse.Namespace) -> int:
-    """Capture one filtered RealSense frameset and print depth/mesh diagnostics."""
-    from drivers.sensors.RealsenseCamera import RealsenseCam
+def run_healthcheck(args: argparse.Namespace) -> int:
+    """Capture one filtered RealSense frameset and print 3D scan health."""
+    from drivers.sensors.RealsenseCamera import RealsenseCam, RealSenseConfig
 
-    parent_conn, child_conn = Pipe()
-    cam = RealsenseCam(
-        child_conn,
-        warmup_frames=args.warmup_frames,
-        capture_frames=args.capture_frames,
-    )
-    cam.data = cam.createDataDict()
+    config = RealSenseConfig.from_env()
+    cam = RealsenseCam(config=config)
 
     try:
         with _camera_leds_white(enabled=not args.no_led):
-            last_exc: Exception | None = None
-            filtered_depth_m = None
-            vertices_hw3 = None
-            color_rgb = None
-            for attempt in range(1, 3):
-                try:
-                    cam._ensure_pipeline_objects()
-                    profile = cam._start_pipeline()
-                    (
-                        _filtered_frameset,
-                        filtered_depth_frame,
-                        _color_frame,
-                        vertices_hw3,
-                        color_rgb,
-                    ) = cam._capture_filtered_frameset(profile=profile)
-                    filtered_depth_m = (
-                        np.asanyarray(filtered_depth_frame.get_data(), dtype=np.float64)
-                        * float(cam.depth_scale)
-                    )
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    logging.warning("Diagnostic capture attempt %d/2 failed: %s", attempt, exc)
-                finally:
-                    cam._stop_pipeline_safely()
-
-                if attempt == 1:
-                    cam._hardware_reset_and_wait()
-                    cam._discard_pipeline_objects()
-
-            if filtered_depth_m is None or vertices_hw3 is None or color_rgb is None:
-                raise RuntimeError(f"Diagnostic capture failed: {last_exc}")
+            captured = cam.capture_frame(max_attempts=2)
     finally:
         cam.kill()
-        parent_conn.close()
-        child_conn.close()
 
-    telemetry = compute_depth_telemetry(
-        filtered_depth_m,
-        min_depth_m=cam.min_depth_m,
-        max_depth_m=cam.max_depth_m,
-        roi_fraction=cam.ae_roi_fraction,
+    health = evaluate_scan_health(
+        captured.vertices_hw3,
+        captured.color_rgb,
+        captured.filtered_depth_raw,
+        captured.depth_scale,
+        min_depth_m=config.min_depth_m,
+        max_depth_m=config.max_depth_m,
+        roi_fraction=config.ae_roi_fraction,
+        bin_radius_m=config.bin_radius_m,
+        xy_bounds_m=config.xy_bounds_m,
     )
-
-    ply_path: Path | None = None
-    if args.export_ply is not None:
-        build_and_write_binary_ply(
-            vertices_hw3,
-            color_rgb,
-            args.export_ply,
-            min_depth_m=DEFAULT_MIN_DEPTH_M,
-            max_depth_m=DEFAULT_MAX_DEPTH_M,
-            max_edge_m=DEFAULT_MAX_EDGE_M,
-            bin_radius_m=cam.bin_radius_m,
-            xy_bounds_m=cam.xy_bounds_m,
-        )
-        ply_path = args.export_ply
-
-    bbox_summary = compute_vertex_bbox_summary(
-        vertices_hw3,
-        min_depth_m=cam.min_depth_m,
-        max_depth_m=cam.max_depth_m,
-    )
-    report = build_diagnostic_report(telemetry, bbox_summary, ply_path=ply_path)
 
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(health.to_dict(), indent=2))
     else:
-        print(format_human_report(report))
+        print(format_health_report(health))
 
-    return 0 if report["passed"] else 1
+    return 0 if health.passed else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -308,8 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(message)s",
         stream=sys.stderr,
     )
-    args = parse_args(argv)
-    return run_diagnostic(args)
+    return run_healthcheck(parse_args(argv))
 
 
 if __name__ == "__main__":

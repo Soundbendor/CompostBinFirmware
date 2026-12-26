@@ -1,4 +1,4 @@
-"""Unit tests for NumPy + trimesh RealSense D401/D405 geometry, binary PLY, and telemetry helpers."""
+"""Unit tests for NumPy + trimesh RealSense D401/D405 point-cloud, PLY, and telemetry helpers."""
 
 from __future__ import annotations
 
@@ -11,15 +11,14 @@ import trimesh
 
 from helpers.realsense_geometry import (
     build_and_write_binary_ply,
-    center_vertices_for_display,
+    build_point_cloud,
     colorize_depth_metric_rgb,
     compute_depth_telemetry,
     parse_xy_bounds_env,
 )
 from tools.realsense_diag import (
-    build_diagnostic_report,
-    compute_vertex_bbox_summary,
-    format_human_report,
+    evaluate_scan_health,
+    format_health_report,
 )
 
 
@@ -28,12 +27,13 @@ def _make_plane_grid(
     width: int = 20,
     *,
     depth_m: float = 0.210,
+    dtype: type[np.floating] = np.float32,
 ) -> np.ndarray:
     """Synthesize a camera-frame (H, W, 3) grid on a flat plane at depth_m."""
-    ys = np.linspace(-0.08, 0.08, height)
-    xs = np.linspace(-0.12, 0.12, width)
+    ys = np.linspace(-0.08, 0.08, height, dtype=dtype)
+    xs = np.linspace(-0.12, 0.12, width, dtype=dtype)
     xg, yg = np.meshgrid(xs, ys)
-    zg = np.full((height, width), depth_m, dtype=np.float64)
+    zg = np.full((height, width), depth_m, dtype=dtype)
     return np.stack((xg, yg, zg), axis=2)
 
 
@@ -62,97 +62,58 @@ def test_colorize_depth_metric_rgb_maps_window_and_paints_invalid_black():
     assert tuple(int(c) for c in rgb[0, 4]) == (128, 0, 0)
 
 
-def test_center_vertices_for_display_flips_axes_and_centers_median():
-    verts = _make_plane_grid(12, 16, depth_m=0.210)
-    # Raise left half by 4 cm closer to camera (smaller camera Z => higher +Z after flip).
-    verts[:, :8, 2] = 0.170
-
-    centered = center_vertices_for_display(verts)
-    assert np.allclose(np.median(centered.reshape(-1, 3), axis=0), 0.0, atol=1e-9)
-    # Closer surface must have strictly higher +Z than the farther floor.
-    assert centered[6, 2, 2] > centered[6, 12, 2]
-    assert (centered[6, 2, 2] - centered[6, 12, 2]) == pytest.approx(0.040, abs=1e-6)
-
-
-def test_build_and_write_binary_ply_clips_outliers_caps_edges_and_centers_mesh(tmp_path):
-    # Fine 4 mm grid so adjacent pixels satisfy the 18 mm edge threshold.
+def test_build_and_write_binary_ply_clips_outliers_flips_axes_and_centers_cloud(tmp_path):
     h, w = 20, 20
-    xs = np.linspace(-0.04, 0.04, w)
-    ys = np.linspace(-0.04, 0.04, h)
+    xs = np.linspace(-0.04, 0.04, w, dtype=np.float32)
+    ys = np.linspace(-0.04, 0.04, h, dtype=np.float32)
     xg, yg = np.meshgrid(xs, ys)
-    zg = np.full((h, w), 0.305, dtype=np.float64)
+    zg = np.full((h, w), 0.305, dtype=np.float32)
 
-    # Raise left half by 6 cm (step cliff > 18 mm edge cap) to verify no curtain faces bridge it.
+    # Raise left half by 6 cm closer to camera (smaller camera Z => higher +Z after flip).
     zg[:, :10] = 0.245
-    # Inject rogue far stereo-mismatch outlier at Z = 5.0 m.
+    # Inject rogue far stereo-mismatch outlier (Z = 5.0 m), zero depth, and NaN.
     zg[0, 0] = 5.0
-    # Inject detached single-pixel floating glare point inside [0.07, 0.45] but 8 cm off surface.
-    zg[18, 18] = 0.12
+    zg[0, 1] = 0.0
+    zg[0, 2] = float("nan")
 
     verts = np.stack((xg, yg, zg), axis=2)
     rgb = np.full((h, w, 3), (10, 120, 220), dtype=np.uint8)
 
-    ply_path = tmp_path / "mesh.ply"
-    stats = build_and_write_binary_ply(verts, rgb, ply_path, max_edge_m=0.018)
-
-    assert stats.vertex_count > 0
-    assert stats.face_count > 0
-    # Far outlier (Z=5.0m) and isolated floating speckle must NOT inflate bbox.
-    assert stats.bbox_min is not None and stats.bbox_max is not None
-    assert (stats.bbox_max[2] - stats.bbox_min[2]) == pytest.approx(0.060, abs=0.002)
+    ply_path = tmp_path / "cloud.ply"
+    point_count = build_and_write_binary_ply(verts, rgb, ply_path)
+    assert point_count == h * w - 3
 
     header = _read_ply_header(ply_path)
     assert "format binary_little_endian 1.0" in header
-    assert "property float nx" in header
+    assert "element face" not in header
+    assert "property float nx" not in header
 
     loaded = trimesh.load(ply_path, process=False)
-    assert isinstance(loaded, trimesh.Trimesh)
-    assert len(loaded.vertices) == stats.vertex_count
-    assert len(loaded.faces) == stats.face_count
-    assert np.all(loaded.visual.vertex_colors[:, :3] == np.array([10, 120, 220], dtype=np.uint8))
+    assert isinstance(loaded, trimesh.PointCloud)
+    assert len(loaded.vertices) == point_count
+    assert np.all(loaded.colors[:, :3] == np.array([10, 120, 220], dtype=np.uint8))
 
-    # Every emitted triangle must strictly obey the 18 mm edge length cap.
     xyz = np.asarray(loaded.vertices, dtype=np.float64)
-    faces = np.asarray(loaded.faces, dtype=np.int32)
-    p0 = xyz[faces[:, 0]]
-    p1 = xyz[faces[:, 1]]
-    p2 = xyz[faces[:, 2]]
-    assert np.max(np.linalg.norm(p1 - p0, axis=1)) <= 0.0181
-    assert np.max(np.linalg.norm(p2 - p1, axis=1)) <= 0.0181
-    assert np.max(np.linalg.norm(p0 - p2, axis=1)) <= 0.0181
-
-    # Normals should be unit-length and point upward (+Z).
-    normals = np.asarray(loaded.vertex_normals, dtype=np.float64)
-    assert np.allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1e-4)
-    assert np.all(normals[:, 2] > 0.99)
+    # Closer left half must have strictly higher +Z than farther right half (6 cm step).
+    assert (float(np.max(xyz[:, 2])) - float(np.min(xyz[:, 2]))) == pytest.approx(0.060, abs=1e-4)
+    assert np.all(np.abs(np.median(xyz, axis=0)) < 1e-4)
+    left_z = xyz[xyz[:, 0] < -0.01, 2]
+    right_z = xyz[xyz[:, 0] > 0.01, 2]
+    assert float(np.mean(left_z) - np.mean(right_z)) == pytest.approx(0.060, abs=1e-4)
 
 
-def test_build_and_write_binary_ply_handles_empty_and_zero_face_meshes(tmp_path):
-    # 1. Completely empty frame (all depths outside [min_depth_m, max_depth_m])
-    empty_verts = np.zeros((8, 8, 3), dtype=np.float64)
+def test_build_and_write_binary_ply_handles_empty_point_cloud(tmp_path):
+    empty_verts = np.zeros((8, 8, 3), dtype=np.float32)
     rgb = np.full((8, 8, 3), (12, 34, 56), dtype=np.uint8)
     empty_ply = tmp_path / "empty.ply"
-    empty_stats = build_and_write_binary_ply(empty_verts, rgb, empty_ply)
-    assert empty_stats.vertex_count == 0
-    assert empty_stats.face_count == 0
-    assert empty_stats.bbox_min is None
-    assert empty_ply.stat().st_size > 0
-    assert "format binary_little_endian 1.0" in _read_ply_header(empty_ply)
 
-    # 2. Valid points spaced wider than max_edge_m -> 0 faces, retains valid vertices
-    sparse_verts = _make_plane_grid(6, 6, depth_m=0.305)
-    sparse_rgb = np.full((6, 6, 3), (90, 80, 70), dtype=np.uint8)
-    sparse_ply = tmp_path / "sparse.ply"
-    sparse_stats = build_and_write_binary_ply(
-        sparse_verts, sparse_rgb, sparse_ply, max_edge_m=0.001
-    )
-    assert sparse_stats.vertex_count == 36
-    assert sparse_stats.face_count == 0
-    assert sparse_stats.bbox_min is not None and sparse_stats.bbox_max is not None
-    assert sparse_ply.stat().st_size > 0
-    sparse_header = _read_ply_header(sparse_ply)
-    assert "format binary_little_endian 1.0" in sparse_header
-    assert "property float nx" not in sparse_header
+    point_count = build_and_write_binary_ply(empty_verts, rgb, empty_ply)
+    assert point_count == 0
+    assert empty_ply.stat().st_size > 0
+    header = _read_ply_header(empty_ply)
+    assert "format binary_little_endian 1.0" in header
+    assert "element vertex 0" in header
+    assert "element face" not in header
 
 
 def test_build_and_write_binary_ply_centers_median_and_applies_wall_masking(tmp_path):
@@ -160,17 +121,23 @@ def test_build_and_write_binary_ply_centers_median_and_applies_wall_masking(tmp_
     rgb = np.full((20, 20, 3), 200, dtype=np.uint8)
 
     ply_centered = tmp_path / "centered.ply"
-    stats_centered = build_and_write_binary_ply(verts, rgb, ply_centered)
-    assert stats_centered.bbox_median is not None
-    assert all(abs(c) < 1e-4 for c in stats_centered.bbox_median)
+    centered_count = build_and_write_binary_ply(verts, rgb, ply_centered)
+    loaded_centered = trimesh.load(ply_centered, process=False)
+    median_centered = np.median(np.asarray(loaded_centered.vertices), axis=0)
+    assert np.all(np.abs(median_centered) < 1e-4)
 
-    ply_masked = tmp_path / "masked.ply"
-    stats_masked = build_and_write_binary_ply(
-        verts, rgb, ply_masked, bin_radius_m=0.05
+    ply_radius = tmp_path / "radius.ply"
+    radius_count = build_and_write_binary_ply(verts, rgb, ply_radius, bin_radius_m=0.05)
+    assert 0 < radius_count < centered_count
+    loaded_radius = trimesh.load(ply_radius, process=False)
+    xy_radius = np.asarray(loaded_radius.vertices)[:, :2]
+    assert float(np.max(np.hypot(xy_radius[:, 0], xy_radius[:, 1]))) <= 0.055
+
+    ply_box = tmp_path / "box.ply"
+    box_count = build_and_write_binary_ply(
+        verts, rgb, ply_box, xy_bounds_m=(-0.04, 0.04, -0.03, 0.03)
     )
-    assert stats_masked.vertex_count < stats_centered.vertex_count
-    assert stats_masked.bbox_max is not None
-    assert math.hypot(stats_masked.bbox_max[0], stats_masked.bbox_max[1]) <= 0.075
+    assert 0 < box_count < centered_count
 
 
 def test_parse_xy_bounds_env_and_telemetry_and_diag_report():
@@ -184,12 +151,42 @@ def test_parse_xy_bounds_env_and_telemetry_and_diag_report():
     assert 0.35 <= tel.valid_roi_ratio <= 0.65
     assert tel.median_depth_m == pytest.approx(0.28)
 
-    verts = _make_plane_grid(20, 30, depth_m=0.210)
-    good_tel = compute_depth_telemetry(verts[:, :, 2])
-    bbox = compute_vertex_bbox_summary(verts)
-    report = build_diagnostic_report(good_tel, bbox)
-    text = format_human_report(report)
+    # Raw uint16 depth with explicit depth_scale produces identical ROI metrics.
+    depth_raw = np.full((20, 20), 2800, dtype=np.uint16)
+    depth_raw[:10, :] = 0
+    tel_raw = compute_depth_telemetry(depth_raw, depth_scale=0.0001)
+    assert tel_raw.valid_roi_ratio == pytest.approx(tel.valid_roi_ratio)
+    assert tel_raw.median_depth_m == pytest.approx(0.28)
+
+    with pytest.raises(ValueError, match="depth_scale"):
+        compute_depth_telemetry(depth_raw, depth_scale=0.0)
+
+    verts = _make_plane_grid(20, 30, depth_m=0.210, dtype=np.float32)
+    rgb = np.full((20, 30, 3), 200, dtype=np.uint8)
+    depth_raw_good = np.full((20, 30), 2100, dtype=np.uint16)
+
+    cloud = build_point_cloud(verts, rgb)
+    assert isinstance(cloud, trimesh.PointCloud)
+    assert len(cloud.vertices) == 600
+
+    health_pass = evaluate_scan_health(verts, rgb, depth_raw_good, depth_scale=0.0001)
+    assert health_pass.passed is True
+    assert health_pass.valid_roi_ratio == pytest.approx(1.0)
+    assert health_pass.median_depth_m == pytest.approx(0.210)
+    assert health_pass.point_count == len(cloud.vertices)
+    assert health_pass.cloud_extents_m is not None
+
+    text = format_health_report(health_pass)
     assert "PASS" in text
-    assert "valid_roi_ratio" in text
-    assert "median_depth_m" in text
-    assert "centered_bbox" in text
+    assert "roi_fill_rate" in text
+    assert "point_cloud" in text
+    assert "cloud_extents_m" in text
+
+    # Failing scan: empty depth -> zero valid points and None extents (must not crash on PointCloud.extents)
+    empty_verts = np.zeros((20, 30, 3), dtype=np.float32)
+    depth_raw_bad = np.zeros((20, 30), dtype=np.uint16)
+    health_fail = evaluate_scan_health(empty_verts, rgb, depth_raw_bad, depth_scale=0.0001)
+    assert health_fail.passed is False
+    assert health_fail.point_count == 0
+    assert health_fail.cloud_extents_m is None
+    assert "FAIL" in format_health_report(health_fail)

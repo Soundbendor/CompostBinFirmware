@@ -7,8 +7,8 @@ WORKDIR /firmware
 
 # Install runtime dependencies added since FIRMWARE_BASE was last published.
 RUN /usr/local/bin/pip --python /firmware/.venv/bin/python install --no-cache-dir --no-deps \
-        scipy==1.18.1 trimesh==5.2.6 \
-    && /firmware/.venv/bin/python -c "import scipy, trimesh"
+        trimesh==5.2.6 \
+    && /firmware/.venv/bin/python -c "import trimesh"
 
 # Remove inherited files so source or assets deleted locally cannot linger.
 RUN rm -rf /firmware/src /firmware/media

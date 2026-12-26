@@ -23,8 +23,8 @@ if __name__ == "__main__":
             os.mkdir("../data/")
 
     logger = Logging()
-    _, realsenseControllerConenction = Pipe()
-    manager = DriverManager(RealsenseCam(realsenseControllerConenction))
+    parent_conn, child_conn = Pipe()
+    manager = DriverManager(RealsenseCam(child_conn))
 
     while True:
         try:
@@ -32,9 +32,12 @@ if __name__ == "__main__":
             manager.setEvent("Realsense.CAPTURE")
             while manager.getEvent("Realsense.CAPTURE"):
                 sleep(0.1)
+            result = parent_conn.recv()
+            print(f"Capture complete: {result}")
             sleep(5)
-            print("Capture complete!")
 
         except KeyboardInterrupt:
             manager.kill()
-            exit(0)
+            parent_conn.close()
+            child_conn.close()
+            raise SystemExit(0)

@@ -17,7 +17,6 @@ dependencies = [
     "pillow>=12.2.0",
     "pyaudio>=0.2.14",
     "pynau7802>=0.2.2",
-    "scipy>=1.15.0",
     "smbus2>=0.4.3",
     "trimesh>=5.2.6",
 ]
